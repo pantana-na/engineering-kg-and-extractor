@@ -68,14 +68,44 @@ if [[ "${SEED_PREEXTRACTED_DATA}" == "true" ]]; then
 fi
 
 # 3. Ensure Cloud Spanner schema.sql + DDL v2 (OkfTextEmbeddingModel + ANN Vector Index)
-echo "[3/4] Applying idempotent Cloud Spanner schema & DDL v2 (OkfTextEmbeddingModel + ANN Vector Index)..."
+# Fail-fast on fresh DB (zero `|| true` error masking); idempotent skip only when base tables already exist.
+echo "[3/4] Applying fail-fast idempotent Cloud Spanner schema & DDL v2 (OkfTextEmbeddingModel + ANN Vector Index)..."
 SCHEMA_FILE="${REPO_ROOT}/query_agent/spanner/schema.sql"
-if [[ -f "${SCHEMA_FILE}" ]]; then
+if [[ ! -f "${SCHEMA_FILE}" ]]; then
+  echo "ERROR: Missing Spanner schema file at ${SCHEMA_FILE}" >&2
+  exit 1
+fi
+
+EXISTING_BASE_TABLES="$(gcloud spanner databases execute-sql "${SPANNER_DATABASE_ID}" \
+  --instance="${SPANNER_INSTANCE_ID}" \
+  --project="${PROJECT_ID}" \
+  --sql="SELECT COUNT(*) AS cnt FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = '' AND TABLE_NAME IN ('RawSourceDocuments', 'OkfConcepts', 'OkfSectionChunks', 'EngineeringEntities', 'FactAssertions')" \
+  --format="json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(int(d["rows"][0][0]))')"
+
+if [[ "${EXISTING_BASE_TABLES}" -eq 0 ]]; then
+  echo "  -> Fresh Spanner database detected (0 base tables); applying full schema.sql (fail-fast)..."
   gcloud spanner databases ddl update "${SPANNER_DATABASE_ID}" \
     --instance="${SPANNER_INSTANCE_ID}" \
     --project="${PROJECT_ID}" \
     --ddl-file="${SCHEMA_FILE}" \
-    --quiet || true
+    --quiet
+elif [[ "${EXISTING_BASE_TABLES}" -lt 5 ]]; then
+  echo "ERROR: Partial Spanner schema detected (${EXISTING_BASE_TABLES}/5 base tables present). Refusing to continue silently." >&2
+  exit 1
+else
+  echo "  -> Existing Spanner base schema verified (${EXISTING_BASE_TABLES}/5 base tables present); skipping initial CREATE TABLE statements."
+fi
+
+# Post-DDL verification gate: confirm core graph tables exist before proceeding
+VERIFIED_TABLES="$(gcloud spanner databases execute-sql "${SPANNER_DATABASE_ID}" \
+  --instance="${SPANNER_INSTANCE_ID}" \
+  --project="${PROJECT_ID}" \
+  --sql="SELECT COUNT(*) AS cnt FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = '' AND TABLE_NAME IN ('RawSourceDocuments', 'OkfConcepts', 'OkfSectionChunks', 'EngineeringEntities', 'FactAssertions')" \
+  --format="json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(int(d["rows"][0][0]))')"
+
+if [[ "${VERIFIED_TABLES}" -ne 5 ]]; then
+  echo "ERROR: Spanner DDL verification failed (expected 5 core tables, found ${VERIFIED_TABLES})." >&2
+  exit 1
 fi
 
 MODEL_DDL_FILE="$(mktemp)"

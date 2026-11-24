@@ -100,6 +100,21 @@ def test_click_to_deploy_terraform_enforces_native_iap_and_dynamic_org_domain() 
     assert "vision_cache.tar.gz" in main_tf
     assert 'role     = "roles/dataplex.catalogEditor"' in main_tf or '"roles/dataplex.catalogEditor"' in main_tf
 
+    # Fresh-Argolis hardening: dedicated Cloud Build SA with explicit IAM + managed staging/log bucket
+    assert 'resource "google_service_account" "okf_cloudbuild_sa"' in main_tf
+    assert '"roles/artifactregistry.writer"' in main_tf
+    assert '"roles/cloudbuild.builds.builder"' in main_tf
+    assert "--service-account=" in main_tf
+    assert "--gcs-source-staging-dir=" in main_tf
+    assert "--gcs-log-dir=" in main_tf
+
+    # Fresh-Argolis hardening: fail-fast idempotent Spanner DDL (no `|| true` error masking)
+    seeder_sh = (CLICK_TO_DEPLOY_DIR / "scripts" / "seed_gcs_and_spanner.sh").read_text(encoding="utf-8")
+    seeder_nc = _strip_tf_comments(seeder_sh)
+    assert "|| true" not in seeder_nc
+    assert "INFORMATION_SCHEMA.TABLES" in seeder_nc
+    assert "VERIFIED_TABLES" in seeder_nc
+
 
 def test_resolve_org_domain_script_handles_empty_input_gracefully() -> None:
     """Step 2: Verify resolve_org_domain.sh returns valid JSON with required keys on empty project_id."""

@@ -115,6 +115,13 @@ locals {
     "roles/cloudtrace.agent",
     "roles/artifactregistry.reader",
   ])
+
+  cloudbuild_sa_roles = toset([
+    "roles/cloudbuild.builds.builder",
+    "roles/artifactregistry.writer",
+    "roles/logging.logWriter",
+    "roles/storage.objectAdmin",
+  ])
 }
 
 # ------------------------------------------------------------------------------
@@ -197,6 +204,22 @@ resource "google_project_iam_member" "runtime_sa_roles" {
   member   = "serviceAccount:${google_service_account.okf_workbench_sa.email}"
 }
 
+# Dedicated least-privilege Cloud Build SA (works on fresh Argolis projects where
+# iam.automaticIamGrantsForDefaultServiceAccounts disables default SA Editor roles)
+resource "google_service_account" "okf_cloudbuild_sa" {
+  project      = var.project_id
+  account_id   = "okf-cloudbuild"
+  display_name = "OKF Cloud Build SA (Demo 2403)"
+  depends_on   = [google_project_service.required_apis]
+}
+
+resource "google_project_iam_member" "cloudbuild_sa_roles" {
+  for_each = local.cloudbuild_sa_roles
+  project  = var.project_id
+  role     = each.value
+  member   = "serviceAccount:${google_service_account.okf_cloudbuild_sa.email}"
+}
+
 # Grant Spanner Service Agent Vertex AI access for native Spanner ML.PREDICT embeddings
 resource "google_project_iam_member" "spanner_sa_aiplatform_user" {
   project    = var.project_id
@@ -209,6 +232,7 @@ resource "time_sleep" "wait_iam_propagation" {
   create_duration = "30s"
   depends_on = [
     google_project_iam_member.runtime_sa_roles,
+    google_project_iam_member.cloudbuild_sa_roles,
     google_project_iam_member.spanner_sa_aiplatform_user,
     google_project_service_identity.iap_sa,
   ]
@@ -239,6 +263,9 @@ resource "null_resource" "build_workbench_image" {
       gcloud builds submit "${local.repo_root}" \
         --project="${var.project_id}" \
         --region="${var.region}" \
+        --service-account="projects/${var.project_id}/serviceAccounts/${google_service_account.okf_cloudbuild_sa.email}" \
+        --gcs-source-staging-dir="gs://${google_storage_bucket.okf_knowledge_bucket.name}/_cloudbuild/source" \
+        --gcs-log-dir="gs://${google_storage_bucket.okf_knowledge_bucket.name}/_cloudbuild/logs" \
         --tag="${local.image_uri}" \
         --quiet
     EOT
@@ -246,6 +273,7 @@ resource "null_resource" "build_workbench_image" {
 
   depends_on = [
     google_artifact_registry_repository.okf_workbench,
+    google_storage_bucket_iam_member.cloudbuild_bucket_admin,
     time_sleep.wait_iam_propagation,
   ]
 }
@@ -282,6 +310,12 @@ resource "google_storage_bucket_iam_member" "runtime_bucket_admin" {
   bucket = google_storage_bucket.okf_knowledge_bucket.name
   role   = "roles/storage.objectAdmin"
   member = "serviceAccount:${google_service_account.okf_workbench_sa.email}"
+}
+
+resource "google_storage_bucket_iam_member" "cloudbuild_bucket_admin" {
+  bucket = google_storage_bucket.okf_knowledge_bucket.name
+  role   = "roles/storage.objectAdmin"
+  member = "serviceAccount:${google_service_account.okf_cloudbuild_sa.email}"
 }
 
 resource "google_spanner_instance" "okf_knowledge_spanner" {
