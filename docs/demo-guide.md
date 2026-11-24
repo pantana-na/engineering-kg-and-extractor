@@ -5,9 +5,9 @@
 * **Tech Lead:** `<google email>`
 * **Demo Leads & Contributors:** `<names / emails>`
 * **Document Self-link:** `<go self link, e.g., go/engineering-kg-demo-guide>`
-* **Link to go/demos:** `go/demos/demo/<demoid>` *(video recording, codebase & resources)*
-* **Source Code Repository:** https://github.com/pantana-na/engineering-kg-and-extractor
-* **Live Demo URL:** https://okf-engineering-workbench-435347747480.asia-southeast1.run.app
+* **Link to go/demos:** [go/demos/demo/2403](http://go/demos/demo/2403) *(video recording, codebase & resources)*
+* **Source Code Repository (Cloud GTM):** https://github.com/cloud-gtm/2403-plant-engineering-knowledge-graph-turning-raw-pids-engineering-docs-into-graph-rag-and-knowledg
+* **Hosting Path:** Path A — Self-Hosted Argolis Click-to-Deploy (`/click-to-deploy`) with **Cloud Run Native IAP** (`iap_enabled = true`) and **pre-extracted OKF `.md` bundle (`335` files) + pre-populated Cloud Spanner Knowledge Graph**
 
 > **Sharing Note for `go/demos` Submission:** Right-click this document in Google Docs → **Share** → set General Access to **Alphabet (All Google FTE) — Viewer**, and share with `alphabet-extendedworkforce@google.com` (Viewer) and `googlers-intern@google.com` (Viewer).
 
@@ -131,53 +131,49 @@ All included demo documents in `reference/raw/` are **100% public, non-proprieta
 | `reference/raw/standards/` | `HAZOP_Training_Guide.pdf` *(9 pages)*, `Risk_Assessment_Matrix.pdf` *(5 pages)* | Public process safety HAZOP methodology & Risk Assessment Matrix training guides |
 | `reference/raw/data_sheets/`, `pfd/`, `moc/` | Ready for live upload during demo | Supports `.pdf`, `.xlsx`, `.xlsm`, `.csv`, `.docx`, `.png`, `.jpg`, `.jpeg`, `.webp` |
 
-- **Code License:** Internal Google Cloud CE demo repository (`https://github.com/pantana-na/engineering-kg-and-extractor`).
+- **Code License:** Internal Google Cloud GTM demo repository (`https://github.com/cloud-gtm/2403-plant-engineering-knowledge-graph-turning-raw-pids-engineering-docs-into-graph-rag-and-knowledg`).
 
 ---
 
-## 4. Setup {#setup}
+## 4. Setup (Argolis Click-to-Deploy — Pre-Seeded in ~10–15 Minutes) {#setup}
 
-### Option A — Instant Access (Use the Live Hosted Demo — Zero Setup)
-Open the public workbench directly in your browser (no login required for demo review):
-- **Live Unified Workbench:** https://okf-engineering-workbench-435347747480.asia-southeast1.run.app
-- **Health Check API:** https://okf-engineering-workbench-435347747480.asia-southeast1.run.app/api/healthz
+This demo ships with a turnkey **`/click-to-deploy/`** Terraform suite containing **pre-extracted OKF `.md` files (`335` files)** and **pre-cached 300-DPI vision sheets (`67` sheets)** under `click-to-deploy/seed_data/`. Deploying into your own Argolis project automatically populates **Cloud Spanner (`323` concepts, `1,492` entities, `2,273` 768-d vectors)** and **Dataplex Universal Catalog** in ~2.5 minutes (zero 5-hour LLM extraction wait) and protects the workbench behind **Cloud Run Native Identity-Aware Proxy (IAP)**.
 
-### Option B — Deploy Into Your Own Argolis GCP Project (~15 Minutes)
+### Option A — Automated Argolis Click-to-Deploy (`terraform apply` in `/click-to-deploy`)
 
-1. **Clone the repository and configure `.env`:**
+1. **Clone the Cloud GTM repository:**
    ```bash
-   git clone https://github.com/pantana-na/engineering-kg-and-extractor.git
-   cd engineering-kg-and-extractor
-   cp .env.example .env
+   git clone https://github.com/cloud-gtm/2403-plant-engineering-knowledge-graph-turning-raw-pids-engineering-docs-into-graph-rag-and-knowledg.git
+   cd 2403-plant-engineering-knowledge-graph-turning-raw-pids-engineering-docs-into-graph-rag-and-knowledg
    ```
-   Edit `.env` to set your `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_PROJECT_NUMBER`, and `DESTINATION_GCS_BUCKET`.
 
-2. **Install Python environment & authenticate:**
+2. **Authenticate with your Argolis account (`admin@<your-ldap>.altostrat.com`):**
    ```bash
-   python3 -m venv .venv
-   .venv/bin/pip install -e ".[dev]"
    gcloud auth login
    gcloud auth application-default login
-   gcloud config set project "$GOOGLE_CLOUD_PROJECT"
+   gcloud config set project "YOUR_ARGOLIS_PROJECT_ID"
    ```
 
-3. **Run one-time GCP project bootstrap (enables APIs, IAM including Dataplex, GCS, Cloud Spanner Enterprise DB + DDL, Artifact Registry):**
+3. **Run Click-to-Deploy Terraform (~10–15 minutes):**
    ```bash
-   bash scripts/bootstrap_gcp_project.sh
+   cd click-to-deploy
+   terraform init
+   terraform apply -var="project_id=YOUR_ARGOLIS_PROJECT_ID" -var="region=asia-southeast1"
    ```
+   - **Automatic IAP Security (Domain Restricted Sharing Compliant):** Terraform enables **Cloud Run Native IAP (`iap_enabled = true`)** with **zero `allUsers`** and dynamically grants `roles/iap.httpsResourceAccessor` to your deploying project's Argolis organization domain (`domain:<your-ldap>.altostrat.com`). *(For a Shared Hosted Google org, pass `-var='iap_access_members=["group:everyone@google.com"]'`.)*
+   - **Pre-Populated Spanner & GCS:** Terraform uploads `reference/raw/` + unpacked `okf_bundle.tar.gz` (`335` `.md`) + `vision_cache.tar.gz` (`67` sheets), applies Spanner DDL v2 (`OkfTextEmbeddingModel` + ANN Vector Index), and runs `okf-pipeline-job` (`JOB_MODE=sync`) automatically.
 
-4. **Deploy the Unified Workbench (`okf-engineering-workbench`) and 24-Hour Batch Job (`okf-pipeline-job`):**
-   ```bash
-   ./deploy.sh --target infra
-   ./deploy.sh --target unified_web    # Deploys publicly with --no-invoker-iam-check --no-iap (zero allUsers)
-   ./deploy.sh --target pipeline_job   # Deploys 24h Cloud Run batch worker
-   ```
-   *(To require Google Cloud IAP login instead of public demo access, run `UNIFIED_WEB_SECURITY_MODE=iap ./deploy.sh --target unified_web`.)*
+4. **Open the printed `workbench_iap_url`** in your Argolis Chrome profile — sign in via Google IAP and start exploring immediately!
 
-5. **Run the initial full extraction + Spanner/Dataplex sync** via the UI (`Extractor Studio` → `Jobs` → `extract_and_sync`) or CLI:
-   ```bash
-   gcloud run jobs execute okf-pipeline-job --region=asia-southeast1
-   ```
+### Option B — CLI Deployment (`bootstrap_gcp_project.sh` + `./deploy.sh`)
+If you prefer shell scripts over Terraform:
+```bash
+cp .env.example .env
+# Edit .env with GOOGLE_CLOUD_PROJECT, DESTINATION_GCS_BUCKET, etc.
+bash scripts/bootstrap_gcp_project.sh
+./deploy.sh --target unified_web    # Deploys with Native IAP + auto org-domain binding
+./deploy.sh --target pipeline_job   # Deploys 24h Cloud Run batch job
+```
 
 ---
 
@@ -343,7 +339,7 @@ This demo is engineered to work cleanly inside standard **Argolis** organization
 
 | Organization Policy | Required Change? | How This Demo Handles It |
 | :--- | :---: | :--- |
-| **`constraints/iam.allowedPolicyMemberDomains`** *(Domain Restricted Sharing)* | **NO relaxation required** | **Zero `allUsers` IAM bindings!** Public demo access uses Cloud Run's Org-Policy-safe **`--no-invoker-iam-check --no-iap`** flag (`invoker_iam_disabled`), and production mode uses **Cloud Run Native IAP** (`--iap --invoker-iam-check`). |
+| **`constraints/iam.allowedPolicyMemberDomains`** *(Domain Restricted Sharing)* | **NO relaxation required** | **Zero `allUsers` IAM bindings!** Enforces **Cloud Run Native IAP (`iap_enabled = true`, `--iap --invoker-iam-check`)** and dynamically resolves the deploying project's own Argolis organization domain (`domain:<deployer-org-domain>`) for `roles/iap.httpsResourceAccessor`. |
 | **`constraints/compute.vmExternalIpAccess`** | **NO relaxation required** | Uses fully serverless **Cloud Run** (Direct VPC Egress) + **Cloud Spanner** + **Vertex AI** — zero Compute Engine VMs created. |
 | **`constraints/compute.requireShieldedVm`** | **NO relaxation required** | No GCE VMs required. |
 
@@ -396,6 +392,7 @@ Comments and feedback are always welcome and help improve this demo for customer
 
 | Date | Version | Notes |
 | :--- | :---: | :--- |
-| **Nov 21, 2026** | **v2.3** | Added 6-path multi-format extractor (FlateDecode XObject lossless extraction, 300-DPI `pdftoppm`, 7-PNG 3×2 bridge tiling, OOXML Excel/CSV/Word), empty-stream guard + `gemini-4-hydrogen (thinking_level=LOW)` vision failover, native Spanner `ML.PREDICT` SELECT + batch update, deduplicated Dataplex PDF provenance, persistent GCS Cloud Run Job drawer, dynamic node-aware HAZOP Pre-/Post-Mitigation Risk Matrix prompts, direct Upload modal, and Org-Policy-safe public demo mode (`--no-invoker-iam-check --no-iap`, zero `allUsers`). |
+| **Nov 24, 2026** | **v2.4** | Added turnkey Argolis **`/click-to-deploy/`** Terraform suite with bundled pre-extracted OKF `.md` seed archive (`335` files) + vision cache (`67` sheets) and automated `okf-pipeline-job` (`JOB_MODE=sync`) Spanner/Dataplex pre-population; enforced **Cloud Run Native IAP (`iap_enabled = true`)** with dynamic deployer Argolis org-domain binding (`domain:<org-domain>`, zero hardcoded user/org, zero `allUsers`); migrated repository to Cloud GTM GitHub (`cloud-gtm/2403-...`). |
+| **Nov 21, 2026** | **v2.3** | Added 6-path multi-format extractor (FlateDecode XObject lossless extraction, 300-DPI `pdftoppm`, 7-PNG 3×2 bridge tiling, OOXML Excel/CSV/Word), empty-stream guard + `gemini-4-hydrogen (thinking_level=LOW)` vision failover, native Spanner `ML.PREDICT` SELECT + batch update, deduplicated Dataplex PDF provenance, persistent GCS Cloud Run Job drawer, dynamic node-aware HAZOP Pre-/Post-Mitigation Risk Matrix prompts, and direct Upload modal. |
 | **Nov 20, 2026** | **v2.0** | Unified 2-Tab Engineering Workbench (`okf-engineering-workbench`) combining Query Agent + Extractor Studio, 24-hour Cloud Run Batch Job (`okf-pipeline-job`), selectable Gemini 4 models (`carbon`, `hydrogen`, `argon`, `neon`), Spanner Enterprise ANN Vector Index (`idx_okf_chunks_vec`), and MOC/ECN change-control lifecycle (`MOC_AUTHORITY` / `PENDING_REDRAFT`). |
 | **Sep 2026** | **v1.0** | Initial release of dual-agent OKF v0.2 Extracter Agent and Spanner Graph-RAG Query Agent with Dataplex Universal Catalog integration. |

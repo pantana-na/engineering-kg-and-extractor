@@ -300,13 +300,22 @@ gcloud auth application-default login
 PYTHONPATH=. .venv/bin/uvicorn unified_web.server:app --host 0.0.0.0 --port 8080 --reload
 ```
 
-### 7.4 Deploying to Google Cloud (`./deploy.sh` & Bootstrap)
+### 7.4 Turnkey Argolis Click-to-Deploy (`/click-to-deploy`) & Shell Deployment (`./deploy.sh`)
 
 ```bash
-# First-time GCP project setup (APIs, IAM including Dataplex catalogEditor, GCS, Spanner DDL, Artifact Registry)
-bash scripts/bootstrap_gcp_project.sh
+# Option 1 (Recommended for Argolis / go/demos): Turnkey Click-to-Deploy Terraform
+# Provisions APIs, VPC/NAT, Artifact Registry, Cloud Build, GCS + pre-extracted 335 OKF .md
+# files + 67 cached vision sheets, Cloud Spanner Enterprise + DDL v2, auto-populates Spanner
+# & Dataplex via okf-pipeline-job (JOB_MODE=sync), and deploys IAP-protected okf-engineering-workbench
+# bound dynamically to the deploying project's Argolis organization domain (zero allUsers):
+cd click-to-deploy
+terraform init
+terraform apply -var="project_id=YOUR_ARGOLIS_PROJECT_ID" -var="region=asia-southeast1"
+```
 
-# Deploy everything end-to-end (Infra + Agents + Unified Workbench + 24h Batch Job)
+```bash
+# Option 2: Shell bootstrap & multi-target deploy.sh (defaults unified_web to Cloud Run Native IAP)
+bash scripts/bootstrap_gcp_project.sh
 ./deploy.sh --target all
 
 # Or deploy individual targets:

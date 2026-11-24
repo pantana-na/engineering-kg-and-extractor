@@ -23,7 +23,8 @@ class AppConfig(BaseModel):
     )
     git_repo_url: str = Field(
         default_factory=lambda: os.getenv(
-            "GIT_REPO_URL", "https://github.com/pantana-na/engineering-kg-gc.git"
+            "GIT_REPO_URL",
+            "https://github.com/cloud-gtm/2403-plant-engineering-knowledge-graph-turning-raw-pids-engineering-docs-into-graph-rag-and-knowledg.git",
         )
     )
     google_cloud_project: str = Field(

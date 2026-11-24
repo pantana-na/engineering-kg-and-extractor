@@ -209,6 +209,37 @@ ensure_iap_service_agent_invoker() {
       --role="roles/run.invoker" \
       --quiet >/dev/null 2>&1 || true
   fi
+
+  # Dynamically grant IAP access to the target project's GCP Organization domain (e.g., domain:<deployer>.altostrat.com)
+  # unless explicitly overridden via IAP_ACCESS_MEMBERS (comma-separated IAM members).
+  local iap_members_csv="${IAP_ACCESS_MEMBERS:-}"
+  if [[ -z "${iap_members_csv}" ]]; then
+    local org_id
+    org_id="$(gcloud projects get-ancestors "${PROJECT_ID}" --format='value(id,type)' 2>/dev/null | awk '$2=="organization"{print $1; exit}' || true)"
+    if [[ -n "${org_id}" ]]; then
+      local org_domain
+      org_domain="$(gcloud organizations describe "${org_id}" --format='value(displayName)' 2>/dev/null | tr '[:upper:]' '[:lower:]' | xargs || true)"
+      if [[ -n "${org_domain}" ]]; then
+        iap_members_csv="domain:${org_domain}"
+      fi
+    fi
+  fi
+  if [[ -n "${iap_members_csv}" ]]; then
+    local IFS=','
+    for member in ${iap_members_csv}; do
+      member="$(echo "${member}" | xargs)"
+      [[ -z "${member}" ]] && continue
+      echo "Granting roles/iap.httpsResourceAccessor on ${service_name} to ${member}..."
+      gcloud beta iap web add-iam-policy-binding \
+        --resource-type=cloud-run \
+        --service="${service_name}" \
+        --region="${REGION}" \
+        --project="${PROJECT_ID}" \
+        --member="${member}" \
+        --role="roles/iap.httpsResourceAccessor" \
+        --quiet >/dev/null 2>&1 || true
+    done
+  fi
 }
 
 provision_infra() {
@@ -544,10 +575,10 @@ deploy_unified_workbench_cloud_run() {
   RESOLVED_GCLOUD_FLAGS=()
   local unified_sec_override
   if [[ "${DEPLOY_ENV}" == "PROD" ]]; then
-    unified_sec_override="${PROD_UNIFIED_WEB_SECURITY_MODE:-${UNIFIED_WEB_SECURITY_MODE:-unauthenticated}}"
+    unified_sec_override="${PROD_UNIFIED_WEB_SECURITY_MODE:-${UNIFIED_WEB_SECURITY_MODE:-iap}}"
     PROD_EXTRACTER_WEB_SECURITY_MODE="${unified_sec_override}" resolve_webapp_flags "EXTRACTER_WEB"
   else
-    unified_sec_override="${NONPROD_UNIFIED_WEB_SECURITY_MODE:-${UNIFIED_WEB_SECURITY_MODE:-unauthenticated}}"
+    unified_sec_override="${NONPROD_UNIFIED_WEB_SECURITY_MODE:-${UNIFIED_WEB_SECURITY_MODE:-iap}}"
     NONPROD_EXTRACTER_WEB_SECURITY_MODE="${unified_sec_override}" resolve_webapp_flags "EXTRACTER_WEB"
   fi
 
