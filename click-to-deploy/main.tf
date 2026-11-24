@@ -148,6 +148,16 @@ resource "google_project_service_identity" "spanner_sa" {
   depends_on = [google_project_service.required_apis]
 }
 
+# Wait for newly minted GCP service identities (Spanner, IAP) to replicate in IAM
+# before binding roles to them on brand-new projects.
+resource "time_sleep" "wait_service_identities" {
+  create_duration = "30s"
+  depends_on = [
+    google_project_service_identity.iap_sa,
+    google_project_service_identity.spanner_sa,
+  ]
+}
+
 # ------------------------------------------------------------------------------
 # 2. Dedicated VPC, Subnet (Private Google Access) & Cloud NAT for Direct Egress
 # ------------------------------------------------------------------------------
@@ -225,7 +235,7 @@ resource "google_project_iam_member" "spanner_sa_aiplatform_user" {
   project    = var.project_id
   role       = "roles/aiplatform.user"
   member     = "serviceAccount:${google_project_service_identity.spanner_sa.email}"
-  depends_on = [google_project_service_identity.spanner_sa]
+  depends_on = [time_sleep.wait_service_identities]
 }
 
 resource "time_sleep" "wait_iam_propagation" {
@@ -322,7 +332,7 @@ resource "google_spanner_instance" "okf_knowledge_spanner" {
   project          = var.project_id
   name             = var.spanner_instance_id
   config           = "regional-${var.region}"
-  display_name     = "OKF Knowledge Graph (Demo 2403)"
+  display_name     = "OKF Knowledge Graph"
   processing_units = var.spanner_processing_units
   edition          = "ENTERPRISE"
   labels           = local.common_labels
@@ -348,10 +358,11 @@ resource "google_spanner_database_iam_member" "runtime_spanner_user" {
 # 6. Cloud Run Batch Job (`okf-pipeline-job`) & Automated Pre-Extracted Seeding
 # ------------------------------------------------------------------------------
 resource "google_cloud_run_v2_job" "okf_pipeline_job" {
-  project  = var.project_id
-  name     = var.pipeline_job_name
-  location = var.region
-  labels   = local.common_labels
+  project             = var.project_id
+  name                = var.pipeline_job_name
+  location            = var.region
+  deletion_protection = false
+  labels              = local.common_labels
 
   template {
     task_count = 1
@@ -533,6 +544,7 @@ resource "google_cloud_run_v2_service" "okf_engineering_workbench" {
   ingress              = "INGRESS_TRAFFIC_ALL"
   invoker_iam_disabled = false
   iap_enabled          = true
+  deletion_protection  = false
   labels               = local.common_labels
 
   template {

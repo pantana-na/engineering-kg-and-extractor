@@ -115,6 +115,13 @@ def test_click_to_deploy_terraform_enforces_native_iap_and_dynamic_org_domain() 
     assert "INFORMATION_SCHEMA.TABLES" in seeder_nc
     assert "VERIFIED_TABLES" in seeder_nc
 
+    # Fresh-Argolis hardening: Spanner display_name <= 30 chars, service-identity wait, clean destroy
+    spanner_dn_match = re.search(r'resource "google_spanner_instance"[\s\S]*?display_name\s*=\s*"([^"]+)"', main_tf)
+    assert spanner_dn_match is not None
+    assert 4 <= len(spanner_dn_match.group(1)) <= 30
+    assert 'resource "time_sleep" "wait_service_identities"' in main_tf
+    assert main_tf.count("deletion_protection") >= 3  # Spanner DB + Cloud Run Job + Cloud Run Service
+
 
 def test_resolve_org_domain_script_handles_empty_input_gracefully() -> None:
     """Step 2: Verify resolve_org_domain.sh returns valid JSON with required keys on empty project_id."""
