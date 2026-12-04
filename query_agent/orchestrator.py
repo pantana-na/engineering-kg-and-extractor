@@ -79,17 +79,25 @@ def create_query_agent(model_name: str | None = None) -> Agent:
         resolved_model = validate_gemini_model(model_name, default=get_default_query_model())
     else:
         resolved_model = os.getenv("QUERY_DEFAULT_MODEL", "").strip() or cfg.gemini_model
+    http_timeout_ms = int(os.getenv("QUERY_LLM_HTTP_TIMEOUT_MS", "120000"))
+    thinking_level = os.getenv("QUERY_THINKING_LEVEL", "MEDIUM").strip().upper() or "MEDIUM"
     retry_opts = types.HttpRetryOptions(
-        attempts=5,
+        attempts=2,
         initial_delay=2.0,
         exp_base=2.0,
         http_status_codes=[429, 500, 502, 503, 504],
+    )
+    http_opts = types.HttpOptions(
+        timeout=http_timeout_ms,
+        retry_options=retry_opts,
     )
     use_vertex = (
         os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1")
         or os.getenv("GOOGLE_GENAI_USE_ENTERPRISE", "").lower() in ("true", "1")
     )
-    client_kwargs = {"location": cfg.gemini_location} if use_vertex else None
+    client_kwargs: dict[str, object] = {"http_options": http_opts}
+    if use_vertex:
+        client_kwargs["location"] = cfg.gemini_location
     llm_model = Gemini(
         model=resolved_model,
         retry_options=retry_opts,
@@ -102,6 +110,9 @@ def create_query_agent(model_name: str | None = None) -> Agent:
             "Multi-Stage HAZOP Risk Query Agent."
         ),
         model=llm_model,
+        generate_content_config=types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+        ),
         instruction=QUERY_ORCHESTRATOR_INSTRUCTIONS,
         tools=list(ALL_QUERY_AGENT_TOOLS),
         before_agent_callback=query_agent_before_callback,

@@ -7,9 +7,11 @@
 # ==============================================================================
 set -euo pipefail
 
-# Read JSON input from stdin: {"project_id": "..."}
+# Read JSON input from stdin: {"project_id": "...", "org_id": "...", "gcp_account_name": "..."}
 INPUT_JSON="$(cat)"
 PROJECT_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("project_id","").strip())' "${INPUT_JSON}")"
+INPUT_ORG_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("org_id","").strip())' "${INPUT_JSON}")"
+GCP_ACCOUNT_NAME="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("gcp_account_name","").strip())' "${INPUT_JSON}")"
 
 if [[ -z "${PROJECT_ID}" ]]; then
   echo '{"org_id":"","org_domain":"","iap_member":""}'
@@ -17,9 +19,17 @@ if [[ -z "${PROJECT_ID}" ]]; then
 fi
 
 ORG_ID="$(gcloud projects get-ancestors "${PROJECT_ID}" --format='value(id,type)' 2>/dev/null | awk '$2=="organization"{print $1; exit}' || true)"
+if [[ -z "${ORG_ID}" && -n "${INPUT_ORG_ID}" ]]; then
+  ORG_ID="${INPUT_ORG_ID#organizations/}"
+fi
+
 ORG_DOMAIN=""
 if [[ -n "${ORG_ID}" ]]; then
   ORG_DOMAIN="$(gcloud organizations describe "${ORG_ID}" --format='value(displayName)' 2>/dev/null | tr '[:upper:]' '[:lower:]' | xargs || true)"
+fi
+
+if [[ -z "${ORG_DOMAIN}" && -n "${GCP_ACCOUNT_NAME}" && "${GCP_ACCOUNT_NAME}" == *"@"* && "${GCP_ACCOUNT_NAME}" != *"gserviceaccount.com" ]]; then
+  ORG_DOMAIN="$(echo "${GCP_ACCOUNT_NAME#*@}" | tr '[:upper:]' '[:lower:]' | xargs)"
 fi
 
 IAP_MEMBER=""

@@ -211,3 +211,95 @@ CREATE OR REPLACE PROPERTY GRAPH OkfKnowledgeGraph
       DESTINATION KEY (source_id) REFERENCES RawDocument (source_id)
       LABEL DERIVED_FROM PROPERTIES (concept_id, raw_citation_string, source_role, bundle_version)
   );
+
+-- ============================================================================
+-- Live Digital Twin Additive Schema (SPEC-20261202-LIVE-DIGITAL-TWIN-V1)
+-- Zero breaking changes to the 9 OkfKnowledgeGraph tables above.
+-- Remote Vertex AI model `OkfTwinAnomalyModel` is registered idempotently via
+-- `SpannerGraphRepository.build_twin_anomaly_model_ddl()` / `ensure_twin_schema()`.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS TwinSensorRules (
+  train_id STRING(128) NOT NULL,
+  sensor_id STRING(128) NOT NULL,
+  asset_tag STRING(128) NOT NULL,
+  tag STRING(128) NOT NULL,
+  label STRING(256) NOT NULL,
+  unit STRING(32) NOT NULL,
+  nominal FLOAT64 NOT NULL,
+  lo_lo FLOAT64,
+  lo FLOAT64,
+  hi FLOAT64,
+  hi_hi FLOAT64,
+  relief_setpoint FLOAT64,
+  discrete_expected_state STRING(32),
+  limit_source STRING(32) NOT NULL,
+  source_citation STRING(512),
+  updated_by STRING(256),
+  updated_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true)
+) PRIMARY KEY (train_id, sensor_id);
+
+CREATE TABLE IF NOT EXISTS TwinControlState (
+  train_id STRING(128) NOT NULL,
+  scenario STRING(64) NOT NULL,
+  intensity FLOAT64 NOT NULL,
+  isolated_tags_json STRING(MAX) NOT NULL,
+  updated_by STRING(256),
+  updated_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true)
+) PRIMARY KEY (train_id);
+
+CREATE TABLE IF NOT EXISTS TwinTelemetrySamples (
+  train_id STRING(128) NOT NULL,
+  data_source STRING(32) NOT NULL,
+  sensor_id STRING(128) NOT NULL,
+  recorded_at TIMESTAMP NOT NULL,
+  asset_tag STRING(128) NOT NULL,
+  value FLOAT64 NOT NULL,
+  unit STRING(32) NOT NULL,
+  lo_lo FLOAT64,
+  lo FLOAT64,
+  hi FLOAT64,
+  hi_hi FLOAT64,
+  tier1_breach STRING(32) AS (
+    CASE
+      WHEN (hi_hi IS NOT NULL AND value >= hi_hi) OR (lo_lo IS NOT NULL AND value <= lo_lo) THEN 'CRITICAL'
+      WHEN (hi IS NOT NULL AND value >= hi) OR (lo IS NOT NULL AND value <= lo) THEN 'WARNING'
+      ELSE 'OK'
+    END
+  ) STORED,
+  ewma FLOAT64 NOT NULL,
+  z_score FLOAT64 NOT NULL,
+  severity STRING(32) NOT NULL,
+  source_system STRING(128) NOT NULL,
+  ingested_by STRING(256),
+  expires_at TIMESTAMP NOT NULL
+) PRIMARY KEY (train_id, data_source, sensor_id, recorded_at DESC),
+  ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY));
+
+CREATE TABLE IF NOT EXISTS TwinAlarmEvents (
+  train_id STRING(128) NOT NULL,
+  data_source STRING(32) NOT NULL,
+  alarm_id STRING(128) NOT NULL,
+  asset_tag STRING(128) NOT NULL,
+  sensor_id STRING(128) NOT NULL,
+  tier STRING(32) NOT NULL,
+  severity STRING(32) NOT NULL,
+  rule_name STRING(256) NOT NULL,
+  message STRING(MAX) NOT NULL,
+  current_value FLOAT64 NOT NULL,
+  threshold_value FLOAT64,
+  unit STRING(32) NOT NULL,
+  z_score FLOAT64,
+  source_citation STRING(512),
+  source_system STRING(128) NOT NULL,
+  detected_at TIMESTAMP NOT NULL,
+  acknowledged BOOL NOT NULL,
+  acknowledged_by STRING(256),
+  acknowledged_at TIMESTAMP,
+  ack_note STRING(1024),
+  expires_at TIMESTAMP NOT NULL
+) PRIMARY KEY (train_id, data_source, alarm_id),
+  ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY));
+
+CREATE INDEX IF NOT EXISTS idx_twin_alarms_active
+  ON TwinAlarmEvents(train_id, data_source, acknowledged, detected_at DESC);

@@ -259,6 +259,50 @@ resource "google_cloud_run_v2_service" "okf_engineering_workbench" {
         value = var.query_default_model
       }
       env {
+        name  = "TWIN_DEFAULT_MODEL"
+        value = var.twin_default_model
+      }
+      env {
+        name  = "TWIN_THINKING_LEVEL"
+        value = var.twin_thinking_level
+      }
+      env {
+        name  = "SPANNER_TWIN_ANOMALY_MODEL"
+        value = var.spanner_twin_anomaly_model
+      }
+      env {
+        name  = "TWIN_SIM_RETENTION_HOURS"
+        value = "24"
+      }
+      env {
+        name  = "TWIN_LIVE_RETENTION_DAYS"
+        value = "30"
+      }
+      env {
+        name  = "TWIN_SIM_ALARM_RETENTION_DAYS"
+        value = "7"
+      }
+      env {
+        name  = "TWIN_LIVE_ALARM_RETENTION_DAYS"
+        value = "90"
+      }
+      env {
+        name  = "TWIN_SIM_PERSIST_INTERVAL_SECONDS"
+        value = "5"
+      }
+      env {
+        name  = "TWIN_LIVE_STALENESS_SECONDS"
+        value = "30"
+      }
+      env {
+        name  = "TWIN_SSE_MAX_DURATION_SECONDS"
+        value = "300"
+      }
+      env {
+        name  = "TWIN_DIAGNOSE_COOLDOWN_SECONDS"
+        value = "10"
+      }
+      env {
         name  = "ALLOWED_GEMINI_MODELS"
         value = var.allowed_gemini_models
       }
@@ -396,6 +440,10 @@ resource "google_cloud_run_v2_job" "okf_pipeline_job" {
         env {
           name  = "SPANNER_EMBEDDING_LOCATION"
           value = var.region
+        }
+        env {
+          name  = "SPANNER_TWIN_ANOMALY_MODEL"
+          value = var.spanner_twin_anomaly_model
         }
         env {
           name  = "DESTINATION_GCS_BUCKET"

@@ -297,6 +297,18 @@ provision_infra() {
   else
     echo "Cloud Spanner database ${SPANNER_DB} already exists."
   fi
+
+  local py_bin=".venv/bin/python"
+  if [[ ! -x "${py_bin}" ]]; then
+    py_bin="$(command -v python3 || true)"
+  fi
+  if [[ -n "${py_bin}" ]]; then
+    echo "Applying idempotent Cloud Spanner DDL v2 & Live Digital Twin schema (TTL tables + ML.PREDICT models)..."
+    PYTHONPATH=. GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" GOOGLE_CLOUD_LOCATION="${REGION}" \
+      SPANNER_INSTANCE_ID="${SPANNER_INST}" SPANNER_DATABASE_ID="${SPANNER_DB}" \
+      SPANNER_TWIN_ANOMALY_MODEL="${SPANNER_TWIN_ANOMALY_MODEL:-gemini-4-hydrogen}" \
+      "${py_bin}" -c "from query_agent.spanner.repository import SpannerGraphRepository; r=SpannerGraphRepository(); print('v2:', r.ensure_schema_v2()); print('twin:', r.ensure_twin_schema(include_remote_model=True))"
+  fi
 }
 
 deploy_agent_runtime() {
@@ -593,6 +605,9 @@ deploy_unified_workbench_cloud_run() {
 
   local ext_model="${EXTRACTER_DEFAULT_MODEL:-gemini-4-carbon}"
   local qry_model="${QUERY_DEFAULT_MODEL:-gemini-4-hydrogen}"
+  local twin_model="${TWIN_DEFAULT_MODEL:-gemini-4-hydrogen}"
+  local twin_thinking="${TWIN_THINKING_LEVEL:-MEDIUM}"
+  local twin_anomaly_model="${SPANNER_TWIN_ANOMALY_MODEL:-gemini-4-hydrogen}"
   local allowed_models="${ALLOWED_GEMINI_MODELS:-gemini-4-carbon,gemini-4-hydrogen,gemini-4-argon,gemini-4-neon}"
   local embed_mode="${SPANNER_NATIVE_EMBEDDING_MODE:-native_ml_predict}"
   local embed_loc="${SPANNER_EMBEDDING_LOCATION:-${REGION}}"
@@ -613,13 +628,13 @@ deploy_unified_workbench_cloud_run() {
   fi
 
   echo "=============================================================================="
-  echo "[Cloud Run Unified] Deploying OKF Engineering Knowledge Workbench v2"
+  echo "[Cloud Run Unified] Deploying OKF Engineering Knowledge Workbench (v3 + Live Digital Twin)"
   echo "  Environment:      ${DEPLOY_ENV}"
   echo "  Project:          ${PROJECT_ID} (${proj_num:-unknown})"
   echo "  Region:           ${REGION}"
   echo "  Service Name:     ${unified_svc}"
   echo "  Pipeline Job:     ${pipe_job}"
-  echo "  Default Models:   Extractor=${ext_model} | Query=${qry_model}"
+  echo "  Default Models:   Extractor=${ext_model} | Query=${qry_model} | Twin=${twin_model} (${twin_thinking})"
   echo "  Security/Ingress: ${RESOLVED_SECURITY_MODE} / ${RESOLVED_INGRESS} / VPC=${RESOLVED_VPC_MODE}"
   if [[ -n "${iap_audience}" ]]; then
     echo "  IAP JWT Audience: ${iap_audience}"
@@ -628,7 +643,7 @@ deploy_unified_workbench_cloud_run() {
   echo "=============================================================================="
 
   # Use ^|^ custom delimiter so commas inside ALLOWED_GEMINI_MODELS are preserved verbatim by gcloud
-  local env_str="^|^DEPLOYMENT_ENV=${DEPLOY_ENV}|GOOGLE_CLOUD_PROJECT=${PROJECT_ID}|GOOGLE_CLOUD_PROJECT_NUMBER=${proj_num}|GOOGLE_CLOUD_LOCATION=${REGION}|NONPROD_REGION=${REGION}|GOOGLE_GENAI_USE_VERTEXAI=true|GEMINI_LOCATION=${MODEL_LOCATION}|GEMINI_MODEL=${RESOLVED_GEMINI_MODEL}|EXTRACTER_DEFAULT_MODEL=${ext_model}|QUERY_DEFAULT_MODEL=${qry_model}|ALLOWED_GEMINI_MODELS=${allowed_models}|CLOUD_RUN_INGRESS=${RESOLVED_INGRESS}|CLOUD_RUN_SECURITY_MODE=${RESOLVED_SECURITY_MODE}|CLOUD_RUN_VPC_MODE=${RESOLVED_VPC_MODE}|IAP_JWT_ENFORCEMENT=${iap_enforcement}|IAP_JWT_AUDIENCE=${iap_audience}|EMBEDDING_MODEL=${EMBEDDING_MODEL:-text-embedding-005}|SPANNER_NATIVE_EMBEDDING_MODE=${embed_mode}|SPANNER_EMBEDDING_LOCATION=${embed_loc}|USE_GCS_STORAGE=true|SOURCE_GCS_RAW_PREFIX=${RAW_PREFIX}|DESTINATION_GCS_BUCKET=${GCS_BUCKET}|DESTINATION_GCS_PREFIX=${GCS_PREFIX}|SPANNER_INSTANCE_ID=${SPANNER_INST}|SPANNER_DATABASE_ID=${SPANNER_DB}|DATAPLEX_ENTRY_GROUP_ID=${DATAPLEX_ENTRY_GROUP_ID:-okf-knowledge-assets}|DATAPLEX_TAG_TEMPLATE_ID=${DATAPLEX_TAG_TEMPLATE_ID:-okf-governance-template}|UNIFIED_WEB_SERVICE_NAME=${unified_svc}|PIPELINE_JOB_NAME=${pipe_job}|CLOUD_RUN_JOBS_EXECUTION_MODE=cloud_run_job|OUTPUT_BUNDLE_DIR=/tmp/okf_bundle|JOB_STATUS_DIR=/tmp/okf_job_status|APP_MODULE=unified_web.server:app"
+  local env_str="^|^DEPLOYMENT_ENV=${DEPLOY_ENV}|GOOGLE_CLOUD_PROJECT=${PROJECT_ID}|GOOGLE_CLOUD_PROJECT_NUMBER=${proj_num}|GOOGLE_CLOUD_LOCATION=${REGION}|NONPROD_REGION=${REGION}|GOOGLE_GENAI_USE_VERTEXAI=true|GEMINI_LOCATION=${MODEL_LOCATION}|GEMINI_MODEL=${RESOLVED_GEMINI_MODEL}|EXTRACTER_DEFAULT_MODEL=${ext_model}|QUERY_DEFAULT_MODEL=${qry_model}|TWIN_DEFAULT_MODEL=${twin_model}|TWIN_THINKING_LEVEL=${twin_thinking}|SPANNER_TWIN_ANOMALY_MODEL=${twin_anomaly_model}|TWIN_SIM_RETENTION_HOURS=${TWIN_SIM_RETENTION_HOURS:-24}|TWIN_LIVE_RETENTION_DAYS=${TWIN_LIVE_RETENTION_DAYS:-30}|TWIN_SIM_ALARM_RETENTION_DAYS=${TWIN_SIM_ALARM_RETENTION_DAYS:-7}|TWIN_LIVE_ALARM_RETENTION_DAYS=${TWIN_LIVE_ALARM_RETENTION_DAYS:-90}|TWIN_SIM_PERSIST_INTERVAL_SECONDS=${TWIN_SIM_PERSIST_INTERVAL_SECONDS:-5}|TWIN_LIVE_STALENESS_SECONDS=${TWIN_LIVE_STALENESS_SECONDS:-30}|TWIN_SSE_MAX_DURATION_SECONDS=${TWIN_SSE_MAX_DURATION_SECONDS:-300}|TWIN_DIAGNOSE_COOLDOWN_SECONDS=${TWIN_DIAGNOSE_COOLDOWN_SECONDS:-10}|ALLOWED_GEMINI_MODELS=${allowed_models}|CLOUD_RUN_INGRESS=${RESOLVED_INGRESS}|CLOUD_RUN_SECURITY_MODE=${RESOLVED_SECURITY_MODE}|CLOUD_RUN_VPC_MODE=${RESOLVED_VPC_MODE}|IAP_JWT_ENFORCEMENT=${iap_enforcement}|IAP_JWT_AUDIENCE=${iap_audience}|EMBEDDING_MODEL=${EMBEDDING_MODEL:-text-embedding-005}|SPANNER_NATIVE_EMBEDDING_MODE=${embed_mode}|SPANNER_EMBEDDING_LOCATION=${embed_loc}|USE_GCS_STORAGE=true|SOURCE_GCS_RAW_PREFIX=${RAW_PREFIX}|DESTINATION_GCS_BUCKET=${GCS_BUCKET}|DESTINATION_GCS_PREFIX=${GCS_PREFIX}|SPANNER_INSTANCE_ID=${SPANNER_INST}|SPANNER_DATABASE_ID=${SPANNER_DB}|DATAPLEX_ENTRY_GROUP_ID=${DATAPLEX_ENTRY_GROUP_ID:-okf-knowledge-assets}|DATAPLEX_TAG_TEMPLATE_ID=${DATAPLEX_TAG_TEMPLATE_ID:-okf-governance-template}|UNIFIED_WEB_SERVICE_NAME=${unified_svc}|PIPELINE_JOB_NAME=${pipe_job}|CLOUD_RUN_JOBS_EXECUTION_MODE=cloud_run_job|OUTPUT_BUNDLE_DIR=/tmp/okf_bundle|JOB_STATUS_DIR=/tmp/okf_job_status|APP_MODULE=unified_web.server:app"
 
   local cmd=(
     gcloud run deploy "${unified_svc}"
@@ -658,9 +673,10 @@ deploy_unified_workbench_cloud_run() {
   if [[ -n "${unified_url}" ]]; then
     echo ""
     echo "=============================================================================="
-    echo "OKF Engineering Workbench v2 Live:      ${unified_url}"
+    echo "OKF Engineering Workbench Live:         ${unified_url}"
     echo "Liveness Health Probe (/healthz):       ${unified_url}/healthz"
     echo "Gemini Model Selector API:              ${unified_url}/api/models"
+    echo "Live Digital Twin Trains API:           ${unified_url}/api/twin/trains"
     echo "Unified Status API:                     ${unified_url}/api/status"
     echo "=============================================================================="
   fi
@@ -721,7 +737,7 @@ deploy_pipeline_job_cloud_run() {
     vpc_flags+=("--vpc-connector=${CLOUD_RUN_VPC_CONNECTOR}" "--vpc-egress=${CLOUD_RUN_VPC_EGRESS:-all-traffic}")
   fi
 
-  local job_env="DEPLOYMENT_ENV=${DEPLOY_ENV},GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GOOGLE_CLOUD_LOCATION=${REGION},GOOGLE_GENAI_USE_VERTEXAI=true,USE_GCS_STORAGE=true,GEMINI_LOCATION=${MODEL_LOCATION},GEMINI_MODEL=${ext_model},EXTRACTER_DEFAULT_MODEL=${ext_model},SPANNER_NATIVE_EMBEDDING_MODE=${embed_mode},SPANNER_EMBEDDING_LOCATION=${embed_loc},EMBEDDING_MODEL=${EMBEDDING_MODEL:-text-embedding-005},SOURCE_GCS_RAW_PREFIX=${RAW_PREFIX},DESTINATION_GCS_BUCKET=${GCS_BUCKET},DESTINATION_GCS_PREFIX=${GCS_PREFIX},SPANNER_INSTANCE_ID=${SPANNER_INST},SPANNER_DATABASE_ID=${SPANNER_DB},DATAPLEX_ENTRY_GROUP_ID=${DATAPLEX_ENTRY_GROUP_ID:-okf-knowledge-assets},DATAPLEX_TAG_TEMPLATE_ID=${DATAPLEX_TAG_TEMPLATE_ID:-okf-governance-template},PIPELINE_JOB_NAME=${pipe_job},OUTPUT_BUNDLE_DIR=/tmp/okf_bundle,JOB_STATUS_DIR=/tmp/okf_job_status"
+  local job_env="DEPLOYMENT_ENV=${DEPLOY_ENV},GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GOOGLE_CLOUD_LOCATION=${REGION},GOOGLE_GENAI_USE_VERTEXAI=true,USE_GCS_STORAGE=true,GEMINI_LOCATION=${MODEL_LOCATION},GEMINI_MODEL=${ext_model},EXTRACTER_DEFAULT_MODEL=${ext_model},SPANNER_NATIVE_EMBEDDING_MODE=${embed_mode},SPANNER_EMBEDDING_LOCATION=${embed_loc},SPANNER_TWIN_ANOMALY_MODEL=${SPANNER_TWIN_ANOMALY_MODEL:-gemini-4-hydrogen},EMBEDDING_MODEL=${EMBEDDING_MODEL:-text-embedding-005},SOURCE_GCS_RAW_PREFIX=${RAW_PREFIX},DESTINATION_GCS_BUCKET=${GCS_BUCKET},DESTINATION_GCS_PREFIX=${GCS_PREFIX},SPANNER_INSTANCE_ID=${SPANNER_INST},SPANNER_DATABASE_ID=${SPANNER_DB},DATAPLEX_ENTRY_GROUP_ID=${DATAPLEX_ENTRY_GROUP_ID:-okf-knowledge-assets},DATAPLEX_TAG_TEMPLATE_ID=${DATAPLEX_TAG_TEMPLATE_ID:-okf-governance-template},PIPELINE_JOB_NAME=${pipe_job},OUTPUT_BUNDLE_DIR=/tmp/okf_bundle,JOB_STATUS_DIR=/tmp/okf_job_status"
 
   local job_cmd=(
     gcloud run jobs deploy "${pipe_job}"

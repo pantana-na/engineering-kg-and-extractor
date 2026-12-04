@@ -47,6 +47,10 @@ GEMINI_MODEL_CATALOG: tuple[dict[str, str], ...] = (
 
 DEFAULT_EXTRACTER_MODEL: str = "gemini-4-carbon"
 DEFAULT_QUERY_MODEL: str = "gemini-4-hydrogen"
+DEFAULT_TWIN_MODEL: str = "gemini-4-hydrogen"
+TWIN_DEFAULT_THINKING_LEVEL: str = "MEDIUM"
+TWIN_FALLBACK_MODEL: str = "gemini-4-hydrogen"
+TWIN_FALLBACK_THINKING_LEVEL: str = "LOW"
 
 ALLOWED_RAW_SUBFOLDERS: tuple[str, ...] = (
     "data_sheets",
@@ -77,6 +81,18 @@ def get_default_query_model() -> str:
     """Resolve the default Query Gemini 4 model (default: gemini-4-hydrogen)."""
     cand = os.getenv("QUERY_DEFAULT_MODEL", DEFAULT_QUERY_MODEL).strip()
     return cand if cand in ALLOWED_GEMINI_MODELS else DEFAULT_QUERY_MODEL
+
+
+def get_default_twin_model() -> str:
+    """Resolve the default Live Digital Twin Gemini 4 model (default: gemini-4-hydrogen)."""
+    cand = os.getenv("TWIN_DEFAULT_MODEL", DEFAULT_TWIN_MODEL).strip()
+    return cand if cand in ALLOWED_GEMINI_MODELS else DEFAULT_TWIN_MODEL
+
+
+def get_twin_thinking_level() -> str:
+    """Resolve Digital Twin Gemini thinking level (default: MEDIUM)."""
+    raw = os.getenv("TWIN_THINKING_LEVEL", TWIN_DEFAULT_THINKING_LEVEL).strip().upper()
+    return raw if raw in {"LOW", "MEDIUM", "HIGH"} else TWIN_DEFAULT_THINKING_LEVEL
 
 
 def validate_gemini_model(model: str | None, *, default: str) -> str:

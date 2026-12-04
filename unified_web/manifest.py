@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -52,6 +54,7 @@ class BundleManifestStore:
     def __init__(self, ttl_seconds: float = MANIFEST_CACHE_TTL_SECONDS) -> None:
         self.ttl_seconds = float(ttl_seconds)
         self._lock = threading.Lock()
+        self._rebuild_lock = threading.Lock()
         self._cached_at: float = 0.0
         self._cached_bundle_dir: str = ""
         self._manifest: dict[str, Any] | None = None
@@ -82,77 +85,80 @@ class BundleManifestStore:
         force_gcs: bool = False,
         persist_to_gcs: bool = False,
     ) -> dict[str, Any]:
-        """Rebuild `_manifest.json` from local bundle + raw docs (and optionally sync/upload GCS)."""
-        cfg = get_config()
-        gcs_sync = (
-            sync_bundle_from_gcs(force=force_gcs)
-            if cfg.use_gcs_storage
-            else {"synced": False, "reason": "gcs_disabled", "downloaded_count": 0}
-        )
-        bundle_dir = ensure_bundle_seeded()
-
-        raw_pdfs = list_all_raw_pdfs()
-        okf_files = list_all_okf_files(bundle_dir)
-        sync_version = self._compute_sync_version(raw_pdfs, okf_files)
-
-        # Always expose all 6 canonical supported document types in UI even when count is 0
-        raw_counts: dict[str, int] = {sub: 0 for sub in ALLOWED_RAW_SUBFOLDERS}
-        for p in raw_pdfs:
-            sub = str(p.get("subfolder") or "root")
-            raw_counts[sub] = raw_counts.get(sub, 0) + 1
-
-        okf_counts: dict[str, int] = {}
-        conflict_count = 0
-        for f in okf_files:
-            cat = str(f.get("category") or "root")
-            okf_counts[cat] = okf_counts.get(cat, 0) + 1
-            if f.get("has_conflict"):
-                conflict_count += 1
-
-        manifest = {
-            "schema_version": MANIFEST_SCHEMA_VERSION,
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "sync_version": sync_version,
-            "gcs_sync": gcs_sync,
-            "raw_pdf_count": len(raw_pdfs),
-            "okf_file_count": len(okf_files),
-            "conflict_count": conflict_count,
-            "raw_subfolders": _normalize_raw_subfolders(raw_counts),
-            "okf_categories": okf_counts,
-            "raw_pdfs": raw_pdfs,
-            "okf_files": okf_files,
-        }
-
-        manifest_path = bundle_dir / MANIFEST_FILENAME
-        try:
-            manifest_path.write_text(
-                json.dumps(manifest, ensure_ascii=False),
-                encoding="utf-8",
+        """Rebuild `_manifest.json` from local bundle + raw docs under singleflight lock."""
+        with self._rebuild_lock:
+            cfg = get_config()
+            gcs_sync = (
+                sync_bundle_from_gcs(force=force_gcs)
+                if cfg.use_gcs_storage
+                else {"synced": False, "reason": "gcs_disabled", "downloaded_count": 0}
             )
-        except Exception as exc:
-            logger.debug("Could not write local _manifest.json: %s", exc)
+            bundle_dir = ensure_bundle_seeded()
 
-        if persist_to_gcs and cfg.use_gcs_storage:
+            raw_pdfs = list_all_raw_pdfs()
+            okf_files = list_all_okf_files(bundle_dir)
+            sync_version = self._compute_sync_version(raw_pdfs, okf_files)
+
+            # Always expose all 6 canonical supported document types in UI even when count is 0
+            raw_counts: dict[str, int] = {sub: 0 for sub in ALLOWED_RAW_SUBFOLDERS}
+            for p in raw_pdfs:
+                sub = str(p.get("subfolder") or "root")
+                raw_counts[sub] = raw_counts.get(sub, 0) + 1
+
+            okf_counts: dict[str, int] = {}
+            conflict_count = 0
+            for f in okf_files:
+                cat = str(f.get("category") or "root")
+                okf_counts[cat] = okf_counts.get(cat, 0) + 1
+                if f.get("has_conflict"):
+                    conflict_count += 1
+
+            manifest = {
+                "schema_version": MANIFEST_SCHEMA_VERSION,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "sync_version": sync_version,
+                "gcs_sync": gcs_sync,
+                "raw_pdf_count": len(raw_pdfs),
+                "okf_file_count": len(okf_files),
+                "conflict_count": conflict_count,
+                "raw_subfolders": _normalize_raw_subfolders(raw_counts),
+                "okf_categories": okf_counts,
+                "raw_pdfs": raw_pdfs,
+                "okf_files": okf_files,
+            }
+
+            manifest_path = bundle_dir / MANIFEST_FILENAME
             try:
-                from google.cloud import storage
-
-                client = storage.Client(project=cfg.google_cloud_project)
-                bucket = client.bucket(cfg.destination_gcs_bucket)
-                prefix = cfg.destination_gcs_prefix.strip("/")
-                blob = bucket.blob(f"{prefix}/{MANIFEST_FILENAME}")
-                blob.upload_from_string(
-                    json.dumps(manifest, ensure_ascii=False),
-                    content_type="application/json",
+                fd, tmp_manifest = tempfile.mkstemp(
+                    prefix=".tmp_manifest_", suffix=".json", dir=str(bundle_dir)
                 )
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(manifest, ensure_ascii=False))
+                os.replace(tmp_manifest, manifest_path)
             except Exception as exc:
-                logger.warning("GCS _manifest.json upload notice: %s", exc)
+                logger.debug("Could not write local _manifest.json: %s", exc)
 
-        with self._lock:
-            self._cached_at = time.monotonic()
-            self._cached_bundle_dir = str(bundle_dir)
-            self._manifest = manifest
+            if persist_to_gcs and cfg.use_gcs_storage:
+                try:
+                    from google.cloud import storage
 
-        return manifest
+                    client = storage.Client(project=cfg.google_cloud_project)
+                    bucket = client.bucket(cfg.destination_gcs_bucket)
+                    prefix = cfg.destination_gcs_prefix.strip("/")
+                    blob = bucket.blob(f"{prefix}/{MANIFEST_FILENAME}")
+                    blob.upload_from_string(
+                        json.dumps(manifest, ensure_ascii=False),
+                        content_type="application/json",
+                    )
+                except Exception as exc:
+                    logger.warning("GCS _manifest.json upload notice: %s", exc)
+
+            with self._lock:
+                self._cached_at = time.monotonic()
+                self._cached_bundle_dir = str(bundle_dir)
+                self._manifest = manifest
+
+            return manifest
 
     def _try_load_gcs_manifest(self) -> dict[str, Any] | None:
         """Attempt O(1) single-object fetch of `_manifest.json` from GCS if enabled."""
@@ -183,7 +189,7 @@ class BundleManifestStore:
         return None
 
     def get_manifest(self, *, force_refresh: bool = False) -> dict[str, Any]:
-        """Return cached metadata manifest or rebuild/fetch when stale."""
+        """Return cached metadata manifest or singleflight rebuild/fetch when stale."""
         cfg = get_config()
         bundle_dir = ensure_bundle_seeded()
         now = time.monotonic()
@@ -197,11 +203,27 @@ class BundleManifestStore:
             ):
                 return self._manifest
 
-        if not force_refresh:
+        if force_refresh:
+            return self.rebuild_manifest(
+                force_gcs=bool(cfg.use_gcs_storage),
+                persist_to_gcs=bool(cfg.use_gcs_storage),
+            )
+
+        with self._rebuild_lock:
+            # Double-check in case another concurrent startup call just hydrated the cache
+            now_after = time.monotonic()
+            with self._lock:
+                if (
+                    self._manifest is not None
+                    and self._cached_bundle_dir == str(bundle_dir)
+                    and (now_after - self._cached_at) < self.ttl_seconds
+                ):
+                    return self._manifest
+
             gcs_manifest = self._try_load_gcs_manifest()
             if gcs_manifest is not None:
                 with self._lock:
-                    self._cached_at = now
+                    self._cached_at = time.monotonic()
                     self._cached_bundle_dir = str(bundle_dir)
                     self._manifest = gcs_manifest
                 return gcs_manifest

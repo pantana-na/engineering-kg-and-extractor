@@ -54,15 +54,16 @@ class CognitiveClassifier:
         if self._client is None:
             # Initialized with Vertex AI or standard Gemini API depending on environment
             cfg = get_config()
+            http_timeout_ms = int(os.getenv("EXTRACTER_CLASSIFIER_TIMEOUT_MS", "45000"))
             retry_opts = types.HttpRetryOptions(
-                attempts=5,
+                attempts=2,
                 initial_delay=2.0,
-                max_delay=32.0,
+                max_delay=16.0,
                 exp_base=2.0,
                 jitter=1.0,
                 http_status_codes=[429, 500, 502, 503, 504],
             )
-            http_opts = types.HttpOptions(retry_options=retry_opts)
+            http_opts = types.HttpOptions(timeout=http_timeout_ms, retry_options=retry_opts)
             use_vertex = (
                 os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1")
                 or os.getenv("GOOGLE_GENAI_USE_ENTERPRISE", "").lower() in ("true", "1")
@@ -80,8 +81,11 @@ class CognitiveClassifier:
 
     def classify_intent(self, prompt: str) -> IntentClassificationResult:
         """Classify the user prompt into a canonical intent using model-driven reasoning."""
+        thinking_level = (
+            os.getenv("EXTRACTER_CLASSIFIER_THINKING_LEVEL", "MEDIUM").strip().upper() or "MEDIUM"
+        )
         last_err: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 response = self.client.models.generate_content(
                     model=self.model_name,
@@ -91,6 +95,7 @@ class CognitiveClassifier:
                         response_mime_type="application/json",
                         response_schema=IntentClassificationResult,
                         temperature=0.0,
+                        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
                     ),
                 )
                 if response.parsed and isinstance(
@@ -101,7 +106,7 @@ class CognitiveClassifier:
                 return IntentClassificationResult.model_validate_json(response.text)
             except Exception as e:
                 last_err = e
-                if attempt < 2 and any(
+                if attempt < 1 and any(
                     code in str(e) for code in ("500", "503", "429", "INTERNAL", "UNAVAILABLE")
                 ):
                     time.sleep(2.0 * (2**attempt))

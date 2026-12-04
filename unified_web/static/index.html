@@ -1,51 +1,83 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OKF Engineering Knowledge Workbench v2</title>
+  <title>OKF Engineering Knowledge Workbench</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("okf_workbench_theme");
+        if (saved === "dark" || saved === "light") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/static/css/workbench.css" />
 </head>
 <body>
   <div id="app" class="wb-shell">
-    <!-- Top Unified Navigation Bar -->
+    <!-- 56px Executive Top Bar -->
     <header class="wb-topbar">
       <div class="wb-brand">
+        <button
+          type="button"
+          id="btn-toggle-sidebar"
+          class="wb-icon-btn"
+          title="Toggle Left Explorer Rail"
+          aria-label="Toggle Left Explorer Rail"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="18" height="18" rx="2" />
+            <path d="M9 3v18" />
+          </svg>
+        </button>
+
         <div class="wb-logo" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 2L2 7l10 5 10-5-10-5z" />
-            <path d="M2 17l10 5 10-5" />
-            <path d="M2 12l10 5 10-5" />
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2">
+            <circle cx="6" cy="6" r="2.8" />
+            <circle cx="18" cy="6" r="2.8" />
+            <circle cx="12" cy="18" r="2.8" />
+            <path d="M8.6 6.8h6.8M7.4 8.5l3.3 6.8M16.6 8.5l-3.3 6.8" />
           </svg>
         </div>
+
         <div class="wb-brand-text">
-          <span class="wb-brand-title">OKF Engineering Workbench</span>
+          <div class="wb-brand-title-row">
+            <span class="wb-brand-title">OKF Engineering Workbench</span>
+            <span class="wb-arch-pill">Spanner Graph-RAG • Vector RRF • Dataplex</span>
+          </div>
           <span class="wb-brand-sub" id="topbar-project-meta">Loading project...</span>
         </div>
       </div>
 
-      <!-- Segmented Primary Tab Switcher -->
+      <!-- Segmented Primary Tab Switcher (Knowledge Graph & Query Default Active) -->
       <nav class="wb-tabs" role="tablist" aria-label="Workspace Mode">
-        <button id="tab-btn-extractor" class="wb-tab active" role="tab" aria-selected="true" data-tab="extractor">
-          <span class="wb-tab-dot cyan"></span>
-          Extractor Studio
-        </button>
-        <button id="tab-btn-query" class="wb-tab" role="tab" aria-selected="false" data-tab="query">
+        <button id="tab-btn-query" class="wb-tab active" role="tab" aria-selected="true" data-tab="query">
           <span class="wb-tab-dot emerald"></span>
           Knowledge Graph &amp; Query
         </button>
+        <button id="tab-btn-extractor" class="wb-tab" role="tab" aria-selected="false" data-tab="extractor">
+          <span class="wb-tab-dot cyan"></span>
+          Extractor Studio
+        </button>
+        <button id="tab-btn-twin" class="wb-tab" role="tab" aria-selected="false" data-tab="twin">
+          <span class="wb-tab-dot amber"></span>
+          Live Digital Twin
+        </button>
       </nav>
 
-      <!-- Context-Aware Gemini 4 Model Selector + Pipeline Jobs Drawer Trigger -->
+      <!-- Context-Aware Gemini 4 Model Selector + Jobs + Light/Dark Blueprint Toggle -->
       <div class="wb-controls">
         <div class="wb-model-picker" title="Select Gemini 4 Model (remembered per tab)">
-          <label for="model-select" class="wb-model-label" id="model-context-label">Extractor Model</label>
+          <label for="model-select" class="wb-model-label" id="model-context-label">Query Model</label>
           <select id="model-select" class="wb-select" aria-label="Gemini 4 Model Selector">
             <option value="gemini-4-carbon">Gemini 4 Carbon</option>
-            <option value="gemini-4-hydrogen">Gemini 4 Hydrogen</option>
+            <option value="gemini-4-hydrogen" selected>Gemini 4 Hydrogen</option>
             <option value="gemini-4-argon">Gemini 4 Argon</option>
             <option value="gemini-4-neon">Gemini 4 Neon</option>
           </select>
@@ -56,17 +88,221 @@
           <span>Jobs</span>
           <span id="jobs-badge" class="wb-pill">0</span>
         </button>
+
+        <button id="btn-theme-toggle" type="button" class="wb-btn wb-btn-ghost" aria-label="Switch Theme" title="Toggle Light / Dark Industrial Blueprint">
+          <span id="theme-toggle-text">&#x1F319; Dark Blueprint</span>
+        </button>
       </div>
     </header>
 
     <!-- Main Tab Views -->
     <main class="wb-main">
       <!-- ================================================================ -->
-      <!-- TAB 1: EXTRACTOR STUDIO                                          -->
+      <!-- TAB 1 (DEFAULT): KNOWLEDGE GRAPH & QUERY                         -->
       <!-- ================================================================ -->
-      <section id="panel-extractor" class="wb-panel active" role="tabpanel" aria-labelledby="tab-btn-extractor">
-        <aside class="wb-sidebar">
+      <section id="panel-query" class="wb-panel active" role="tabpanel" aria-labelledby="tab-btn-query">
+        <aside class="wb-sidebar" aria-label="OKF Plant Registry">
           <div class="wb-sidebar-head">
+            <div class="wb-rail-heading-row">
+              <span class="wb-rail-heading">OKF Plant Registry</span>
+              <button id="qry-refresh-btn" class="wb-icon-btn wb-icon-btn-xs" title="Refresh Spanner registry">&#x21bb;</button>
+            </div>
+            <div class="wb-segmented" role="tablist" aria-label="Plant Registry Category">
+              <button type="button" class="wb-seg-btn active" id="qry-rail-tab-equipment" data-qry-rail-mode="equipment" role="tab" aria-selected="true">
+                Equipment <span class="wb-count" id="qry-eq-count">0</span>
+              </button>
+              <button type="button" class="wb-seg-btn" id="qry-rail-tab-concepts" data-qry-rail-mode="concepts" role="tab" aria-selected="false">
+                Concepts <span class="wb-count" id="qry-concept-count">0</span>
+              </button>
+            </div>
+            <div class="wb-search-row">
+              <input id="qry-search-input" type="search" class="wb-input" placeholder="Search tag, name, or unit..." autocomplete="off" />
+            </div>
+            <div class="wb-filter-row">
+              <select id="qry-group-filter" class="wb-select wb-select-sm" style="flex:1;min-width:0" aria-label="Filter by Unit or Category">
+                <option value="">All Units</option>
+              </select>
+              <button id="qry-conflicts-toggle" type="button" class="wb-chip">Conflicts</button>
+            </div>
+            <span class="wb-muted wb-xs mono" id="qry-summary-stats">Loading Spanner...</span>
+          </div>
+
+          <div id="qry-hierarchy-tree" class="wb-list" role="list">
+            <div class="wb-empty">Loading Cloud Spanner Plant Registry...</div>
+          </div>
+        </aside>
+
+        <!-- Center Conversational SSE Query Pane -->
+        <div class="wb-query-center">
+          <div class="wb-query-head">
+            <div class="wb-query-head-left">
+              <div class="wb-demo-menu-wrap">
+                <button
+                  type="button"
+                  id="btn-demo-queries-menu"
+                  class="wb-btn wb-btn-secondary wb-btn-sm"
+                  aria-haspopup="true"
+                  aria-expanded="false"
+                  title="Select one of the 6 focused engineering queries for the active asset"
+                >
+                  <span>&#x26A1; Demo Queries</span>
+                  <span class="wb-count" id="demo-queries-count">6</span>
+                  <span aria-hidden="true">&#x25BE;</span>
+                </button>
+                <div id="demo-queries-popover" class="wb-demo-popover hidden" role="menu" aria-label="Focused Engineering Demo Queries"></div>
+              </div>
+            </div>
+            <div class="wb-query-head-right">
+              <span class="wb-pill wb-focus-pill" id="qry-focus-pill">Focus: Loading...</span>
+              <button id="qry-new-session-btn" class="wb-btn wb-btn-ghost wb-btn-sm" title="Start a fresh multi-turn session">New Chat</button>
+            </div>
+          </div>
+
+          <div id="qry-chat-messages" class="wb-chat-log wb-chat-log-main"></div>
+
+          <form id="qry-chat-form" class="wb-chat-composer">
+            <div class="wb-composer-box">
+              <textarea
+                id="qry-chat-input"
+                class="wb-textarea"
+                rows="2"
+                placeholder="Click a demo scenario above, or ask about specs, P&amp;ID connectivity, HAZOP risk, conflicts, or PDF lineage..."
+              ></textarea>
+              <div class="wb-composer-foot">
+                <span class="wb-muted wb-xs mono" id="qry-stream-status">Ready · SSE Streaming enabled</span>
+                <button id="qry-send-btn" type="submit" class="wb-btn wb-btn-primary">
+                  <span>Ask Agent</span>
+                  <span style="opacity:0.85">&#x21B5;</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <!-- Right Synchronized Context Studio (Knowledge Graph | Dossier | Dataplex & Lineage) -->
+        <aside class="wb-inspector" aria-label="Synchronized Engineering Context Studio">
+          <div class="wb-studio-tabs-bar">
+            <div class="wb-studio-tabs" role="tablist" aria-label="Context Studio Views">
+              <button type="button" class="wb-studio-tab active" data-insp="graph" role="tab" aria-selected="true">
+                <span>&#x1F578;&#xFE0F; Knowledge Graph</span>
+                <span class="wb-tab-count" id="badge-graph-count">0N</span>
+              </button>
+              <button type="button" class="wb-studio-tab" data-insp="dossier" role="tab" aria-selected="false">
+                <span>&#x1F3DB;&#xFE0F; Dossier</span>
+                <span class="wb-tab-count" id="badge-dossier-count">—</span>
+              </button>
+              <button type="button" class="wb-studio-tab" data-insp="catalog" role="tab" aria-selected="false">
+                <span>&#x1F4C4; Dataplex &amp; Lineage</span>
+                <span class="wb-tab-count" id="badge-catalog-count">Live</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Studio Panel 1: Interactive Blueprint SVG Knowledge Graph -->
+          <div id="insp-pane-graph" class="wb-inspector-body active">
+            <div class="wb-graph-toolbar" id="graph-toolbar">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span class="mono wb-xs" style="color:var(--text-secondary)">
+                  Center: <strong id="graph-center-label" style="color:var(--text-primary)">None</strong>
+                </span>
+                <div class="wb-segmented" role="group" aria-label="Hop Depth" id="graph-hop-buttons">
+                  <button type="button" class="wb-seg-btn" data-hop="1">1 Hop</button>
+                  <button type="button" class="wb-seg-btn active" data-hop="2">2 Hops</button>
+                  <button type="button" class="wb-seg-btn" data-hop="3">3 Hops</button>
+                </div>
+                <select id="graph-hops-select" class="hidden" aria-hidden="true">
+                  <option value="1">1-Hop</option>
+                  <option value="2" selected>2-Hop</option>
+                  <option value="3">3-Hop</option>
+                </select>
+              </div>
+
+              <div class="wb-segmented" role="group" aria-label="Graph Visualization Overlay" id="graph-overlay-buttons">
+                <button type="button" class="wb-seg-btn active" data-gmode="topology">Topology</button>
+                <button type="button" class="wb-seg-btn" data-gmode="flow">Flow Trace</button>
+                <button type="button" class="wb-seg-btn" data-gmode="blast">Blast Radius</button>
+              </div>
+            </div>
+
+            <div class="wb-graph-legend">
+              <div class="wb-legend-row">
+                <div class="wb-legend-filters" aria-label="Edge Type Filters">
+                  <span class="wb-legend-group-label">Edges:</span>
+                  <label class="wb-legend-toggle" title="Toggle process connectivity edges (CONNECTS_TO)">
+                    <input type="checkbox" class="edge-filter-cb" value="CONNECTS_TO" checked />
+                    <span class="wb-edge-swatch solid" style="background:var(--g-edge-connect)"></span>
+                    <span>CONNECTS_TO</span>
+                    <span class="wb-legend-count" id="edge-count-CONNECTS_TO">0</span>
+                  </label>
+                  <label class="wb-legend-toggle" title="Toggle instrumentation &amp; trip edges (MONITORS_OR_TRIPS)">
+                    <input type="checkbox" class="edge-filter-cb" value="MONITORS_OR_TRIPS" checked />
+                    <span class="wb-edge-swatch solid" style="background:var(--g-edge-trip)"></span>
+                    <span>MONITORS_OR_TRIPS</span>
+                    <span class="wb-legend-count" id="edge-count-MONITORS_OR_TRIPS">0</span>
+                  </label>
+                  <label class="wb-legend-toggle" title="Toggle source PDF lineage edges (DERIVED_FROM)">
+                    <input type="checkbox" id="graph-lineage-toggle" class="edge-filter-cb" value="DERIVED_FROM" checked />
+                    <span class="wb-edge-swatch dashed" style="border-color:var(--g-edge-derived)"></span>
+                    <span>DERIVED_FROM</span>
+                    <span class="wb-legend-count" id="edge-count-DERIVED_FROM">0</span>
+                  </label>
+                </div>
+                <span class="mono" style="font-size:10px;color:var(--text-muted)">ISO GQL · Drag to Pan</span>
+              </div>
+              <div class="wb-legend-row wb-node-legend-row" aria-label="Node Type Color Key">
+                <span class="wb-legend-group-label">Nodes:</span>
+                <span class="wb-node-key"><span class="wb-node-swatch" style="background:var(--g-equip-fill);border-color:var(--g-equip-stroke)"></span>Equipment</span>
+                <span class="wb-node-key"><span class="wb-node-swatch" style="background:var(--g-inst-fill);border-color:var(--g-inst-stroke)"></span>Instrument</span>
+                <span class="wb-node-key"><span class="wb-node-swatch" style="background:var(--g-doc-fill);border-color:var(--g-doc-stroke)"></span>Raw PDF</span>
+                <span class="wb-node-key"><span class="wb-node-swatch" style="background:var(--g-concept-fill);border-color:var(--g-concept-stroke)"></span>Concept</span>
+                <span class="wb-node-key"><span class="wb-node-swatch conflict"></span>Conflict</span>
+              </div>
+            </div>
+
+            <div id="graph-mode-banner" class="wb-graph-mode-banner hidden" role="status"></div>
+
+            <div id="graph-canvas-wrap" class="wb-graph-wrap">
+              <div id="graph-status-pill" class="wb-graph-pill">Select a tag to visualize graph</div>
+              <div class="wb-graph-zoom-controls">
+                <button type="button" class="wb-zoom-btn" id="btn-zoom-in" title="Zoom In">+</button>
+                <button type="button" class="wb-zoom-btn" id="btn-zoom-out" title="Zoom Out">&minus;</button>
+                <button type="button" class="wb-zoom-btn" id="btn-zoom-reset" title="Reset Zoom &amp; Pan">&#x27F2;</button>
+              </div>
+              <svg id="graph-svg" class="wb-graph-svg"></svg>
+              <div id="graph-inspector-dock" class="wb-graph-dock">
+                <div class="wb-dock-meta">
+                  <div class="wb-dock-title">Graph Inspector</div>
+                  <div class="wb-dock-sub">Click any equipment or instrument node to inspect connections &amp; focus</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Studio Panel 2: Dossier -->
+          <div id="insp-pane-dossier" class="wb-inspector-body">
+            <div id="dossier-content" class="wb-dossier">
+              <div class="wb-empty">Select an equipment tag or concept to inspect grounded Spanner parameters &amp; PDF lineage.</div>
+            </div>
+          </div>
+
+          <!-- Studio Panel 3: Dataplex & Lineage -->
+          <div id="insp-pane-catalog" class="wb-inspector-body">
+            <div id="catalog-content" class="wb-dossier">
+              <div class="wb-empty">Select an equipment, instrument, or graph node to inspect Cloud Spanner governance &amp; Dataplex catalog lineage.</div>
+            </div>
+          </div>
+        </aside>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- TAB 2: EXTRACTOR STUDIO (MATCHING INDUSTRIAL BLUEPRINT)          -->
+      <!-- ================================================================ -->
+      <section id="panel-extractor" class="wb-panel" role="tabpanel" aria-labelledby="tab-btn-extractor">
+        <aside class="wb-sidebar" aria-label="Documents and OKF Bundle Registry">
+          <div class="wb-sidebar-head">
+            <div class="wb-rail-heading-row">
+              <span class="wb-rail-heading">Documents &amp; OKF Bundle</span>
+            </div>
             <div class="wb-segmented" role="group" aria-label="Document List Kind">
               <button class="wb-seg-btn active" data-ext-kind="raw" id="ext-kind-raw">
                 Raw Docs <span class="wb-count" id="ext-raw-count">0</span>
@@ -77,7 +313,7 @@
             </div>
             <div class="wb-search-row">
               <input id="ext-search-input" type="search" class="wb-input" placeholder="Search files or concepts..." autocomplete="off" />
-              <button id="btn-sync-gcs" class="wb-icon-btn" title="Sync GCS (pull latest raw documents & OKF bundle from GCS)">&#x21bb;</button>
+              <button id="btn-sync-gcs" class="wb-icon-btn" title="Force Refresh from GCS (optional — .md concepts auto-load on click)">&#x21bb;</button>
             </div>
             <div class="wb-filter-row" id="ext-filter-chips"></div>
           </div>
@@ -87,16 +323,16 @@
           </div>
 
           <div class="wb-sidebar-foot">
-            <span id="ext-page-meta" class="wb-muted">0 items</span>
+            <span id="ext-page-meta" class="wb-muted mono wb-xs">0 items</span>
             <button id="ext-load-more-btn" class="wb-btn wb-btn-sm wb-btn-ghost hidden">Load more</button>
           </div>
         </aside>
 
         <div class="wb-workspace">
-          <!-- Streamlined Persistent Pipeline Actions Bar (Identical in Raw Docs & OKF Bundle Views) -->
+          <!-- Streamlined Persistent Pipeline Actions Bar -->
           <div class="wb-action-bar">
             <div class="wb-action-group">
-              <button id="btn-open-batch-modal" class="wb-btn wb-btn-primary" title="Open Batch Extract + Sync (Cloud Run Job) launcher & scope guide">
+              <button id="btn-open-batch-modal" class="wb-btn wb-btn-primary" title="Open Batch Extract + Sync (Cloud Run Job) launcher &amp; scope guide">
                 Batch Extract + Sync (Job)
               </button>
 
@@ -105,7 +341,7 @@
               </button>
 
               <button id="btn-open-upload-modal" class="wb-btn wb-btn-ghost" title="Upload a raw engineering document directly to GCS">
-                &#x21ea; Upload Doc
+                &#x21EA; Upload Doc
               </button>
             </div>
 
@@ -116,41 +352,48 @@
             </div>
           </div>
 
-          <!-- Prominent Live Interactive Extraction Running Banner (Locks Competing UI Actions) -->
+          <!-- Live Interactive Extraction Running Banner -->
           <div id="ext-running-banner" class="wb-running-banner hidden" role="status" aria-live="polite">
             <div class="wb-running-banner-left">
               <span class="wb-status-dot running"></span>
               <span id="ext-running-banner-text">Interactive extraction running...</span>
             </div>
-            <button id="btn-banner-open-assistant" class="wb-btn wb-btn-secondary wb-btn-sm" type="button">
-              View Progress
-            </button>
+            <div class="wb-action-group">
+              <button id="btn-banner-open-assistant" class="wb-btn wb-btn-secondary wb-btn-sm" type="button">
+                View Progress
+              </button>
+              <button id="btn-banner-cancel-extract" class="wb-btn wb-btn-danger-ghost wb-btn-sm" type="button" title="Cancel active interactive extraction and unlock UI">
+                Cancel
+              </button>
+            </div>
           </div>
 
-          <!-- Center Viewer + Collapsible Assistant Drawer -->
+          <!-- Center Document & Markdown Viewer + Collapsible Assistant Drawer -->
           <div class="wb-split">
             <div class="wb-viewer" id="ext-viewer">
               <div class="wb-viewer-header" id="ext-viewer-header">
                 <div>
                   <h2 id="ext-viewer-title" class="wb-viewer-title">Select a Raw Document or OKF Concept</h2>
-                  <p id="ext-viewer-subtitle" class="wb-muted">Browse engineering PDFs/DOCX/XLSX or compiled OKF v0.2 Markdown files.</p>
+                  <p id="ext-viewer-subtitle" class="wb-muted">Browse raw engineering PDFs/DOCX/XLSX or compiled OKF v0.2 Markdown files (auto-hydrated from GCS).</p>
                 </div>
                 <div class="wb-viewer-actions" id="ext-viewer-actions"></div>
               </div>
               <div class="wb-viewer-body" id="ext-viewer-body">
                 <div class="wb-welcome-card">
+                  <div class="wb-hero-kicker">OKF v0.2 Multimodal Extractor Studio</div>
                   <h3>Extractor Studio &amp; Cloud Run Pipeline</h3>
-                  <p>
-                    Inspect raw engineering documents on the left, trigger single-document AI extraction via the
-                    <strong>Assistant</strong> drawer, or launch timeout-free <strong>Cloud Run Jobs</strong>
-                    (<code>okf-pipeline-job</code>) for batch extraction and Cloud Spanner synchronization with
-                    native <code>ML.PREDICT</code> embeddings.
+                  <p style="color:var(--text-secondary)">
+                    Inspect raw engineering documents or compiled OKF <code>.md</code> concepts on the left —
+                    extracted Markdown files hydrate automatically from Cloud Storage on click with zero manual reload.
+                    Launch single-document <strong>Extract + Sync (Interactive)</strong> or timeout-free
+                    <strong>Batch Extract + Sync (Cloud Run Jobs)</strong> with Cloud Spanner native
+                    <code>ML.PREDICT</code> embeddings.
                   </p>
                   <div class="wb-kpi-grid" id="ext-kpi-grid">
-                    <div class="wb-kpi"><span class="wb-kpi-val" id="kpi-raw">—</span><span class="wb-kpi-lbl">Raw Documents</span></div>
-                    <div class="wb-kpi"><span class="wb-kpi-val" id="kpi-okf">—</span><span class="wb-kpi-lbl">OKF Concepts</span></div>
-                    <div class="wb-kpi"><span class="wb-kpi-val" id="kpi-conflicts">—</span><span class="wb-kpi-lbl">Active Conflicts</span></div>
-                    <div class="wb-kpi"><span class="wb-kpi-val" id="kpi-sync-ver">—</span><span class="wb-kpi-lbl">Bundle Digest</span></div>
+                    <div class="wb-kpi"><span class="wb-kpi-val" id="kpi-raw">&mdash;</span><span class="wb-kpi-lbl">Raw Documents</span></div>
+                    <div class="wb-kpi"><span class="wb-kpi-val" id="kpi-okf">&mdash;</span><span class="wb-kpi-lbl">OKF Concepts</span></div>
+                    <div class="wb-kpi"><span class="wb-kpi-val" id="kpi-conflicts">&mdash;</span><span class="wb-kpi-lbl">Active Conflicts</span></div>
+                    <div class="wb-kpi"><span class="wb-kpi-val" id="kpi-sync-ver">&mdash;</span><span class="wb-kpi-lbl">Bundle Digest</span></div>
                   </div>
                 </div>
               </div>
@@ -161,9 +404,9 @@
               <div class="wb-drawer-head">
                 <div>
                   <strong>Extraction Assistant</strong>
-                  <span class="wb-muted wb-xs" id="ext-chat-model-pill">gemini-4-carbon</span>
+                  <span class="wb-muted wb-xs mono" id="ext-chat-model-pill" style="margin-left:6px">gemini-4-carbon</span>
                 </div>
-                <button id="btn-close-ext-chat" class="wb-icon-btn" aria-label="Close Assistant">&times;</button>
+                <button id="btn-close-ext-chat" class="wb-icon-btn wb-icon-btn-xs" aria-label="Close Assistant">&times;</button>
               </div>
               <div id="ext-chat-log" class="wb-chat-log">
                 <div class="wb-msg assistant">
@@ -173,7 +416,7 @@
               <form id="ext-chat-form" class="wb-chat-form">
                 <textarea id="ext-chat-input" class="wb-textarea" rows="2" placeholder="Extract equipment specs or audit log.md..."></textarea>
                 <div class="wb-chat-form-foot">
-                  <span class="wb-muted wb-xs">Vertex AI Gemini 4 active</span>
+                  <span class="wb-muted wb-xs mono">Vertex AI Gemini 4 active</span>
                   <button type="submit" id="btn-ext-chat-send" class="wb-btn wb-btn-primary wb-btn-sm">Send</button>
                 </div>
               </form>
@@ -183,93 +426,130 @@
       </section>
 
       <!-- ================================================================ -->
-      <!-- TAB 2: KNOWLEDGE GRAPH & QUERY                                   -->
+      <!-- TAB 3: LIVE DIGITAL TWIN (ISA-101 HMI + SPANNER TTL + ML.PREDICT) -->
       <!-- ================================================================ -->
-      <section id="panel-query" class="wb-panel" role="tabpanel" aria-labelledby="tab-btn-query">
-        <aside class="wb-sidebar">
+      <section id="panel-twin" class="wb-panel" role="tabpanel" aria-labelledby="tab-btn-twin">
+        <!-- Left Rail: Plant Trains & Live Asset Health -->
+        <aside class="wb-sidebar" aria-label="Digital Twin Plant Trains and Asset Health">
           <div class="wb-sidebar-head">
+            <div class="wb-rail-heading-row">
+              <span class="wb-rail-heading">Live Digital Twin</span>
+              <button id="twin-refresh-btn" class="wb-icon-btn wb-icon-btn-xs" title="Recompile trains dynamically from Cloud Spanner">&#x21bb;</button>
+            </div>
+            <div class="twin-prov-wrap">
+              <span id="twin-provenance-pill" class="twin-prov-pill is-sim">SIMULATED · SPANNER 24h TTL</span>
+              <span id="twin-stream-status" class="wb-xs wb-muted">Idle</span>
+            </div>
+            <div class="wb-filter-row" style="margin-top:6px">
+              <select id="twin-train-select" class="wb-select wb-select-sm" style="width:100%" aria-label="Select Plant Train or Spanner Unit">
+                <option value="">Loading trains from Spanner...</option>
+              </select>
+            </div>
             <div class="wb-search-row">
-              <input id="qry-search-input" type="search" class="wb-input" placeholder="Search Spanner tags or concepts..." autocomplete="off" />
-              <button id="qry-refresh-btn" class="wb-icon-btn" title="Refresh Spanner hierarchy">&#x21bb;</button>
-            </div>
-            <div class="wb-filter-row">
-              <button id="qry-conflicts-toggle" class="wb-chip">Conflicts Only</button>
-              <span class="wb-muted wb-xs" id="qry-summary-stats">Lazy Spanner Tree</span>
+              <input id="twin-asset-search" type="search" class="wb-input" placeholder="Search any plant tag (e.g. RH-E-9B, P-12)..." autocomplete="off" />
             </div>
           </div>
-
-          <div id="qry-hierarchy-tree" class="wb-list">
-            <div class="wb-empty">Open this tab to load Spanner hierarchy...</div>
-          </div>
+          <div id="twin-asset-list" class="twin-asset-list" role="list" aria-label="Live Asset Health List"></div>
+          <div class="twin-rail-foot wb-xs wb-muted" id="twin-storage-meta">Spanner TTL · Connecting...</div>
         </aside>
 
-        <!-- Center Conversational SSE Query Pane -->
-        <div class="wb-query-center">
-          <div class="wb-query-head">
-            <div class="wb-prompt-strip" id="qry-prompt-chips"></div>
-            <div class="wb-query-head-right">
-              <span class="wb-pill" id="qry-focus-pill">Focus: All</span>
-              <button id="qry-new-session-btn" class="wb-btn wb-btn-ghost wb-btn-sm">New Chat</button>
-            </div>
-          </div>
-
-          <div id="qry-chat-messages" class="wb-chat-log wb-chat-log-main">
-            <div class="wb-msg assistant">
-              <h3>Spanner Graph-RAG &amp; Lineage Assistant</h3>
-              <p>
-                Ask about equipment parameters, multi-hop P&amp;ID connectivity, cross-document conflicts,
-                or 5-stage HAZOP assessments. Powered by Cloud Spanner Graph + native <code>ML.PREDICT</code>
-                embeddings + SSE streaming.
-              </p>
-            </div>
-          </div>
-
-          <form id="qry-chat-form" class="wb-chat-composer">
-            <textarea id="qry-chat-input" class="wb-textarea" rows="2" placeholder="Ask an engineering, graph traversal, lineage, or HAZOP question..."></textarea>
-            <div class="wb-composer-foot">
-              <span class="wb-muted wb-xs" id="qry-stream-status">Ready · SSE Streaming enabled</span>
-              <button id="qry-send-btn" type="submit" class="wb-btn wb-btn-primary">Ask Agent</button>
-            </div>
-          </form>
-        </div>
-
-        <!-- Right Interactive Inspector (Graph | Dossier | Dataplex Catalog) -->
-        <aside class="wb-inspector">
-          <div class="wb-inspector-head">
-            <div class="wb-segmented" role="group" aria-label="Inspector View">
-              <button class="wb-seg-btn active" data-insp="graph">Graph</button>
-              <button class="wb-seg-btn" data-insp="dossier">Dossier</button>
-              <button class="wb-seg-btn" data-insp="catalog">Dataplex</button>
-            </div>
-            <div class="wb-graph-toolbar" id="graph-toolbar">
-              <select id="graph-hops-select" class="wb-select wb-select-sm" title="Graph Hops">
-                <option value="1">1-Hop</option>
-                <option value="2" selected>2-Hop</option>
-                <option value="3">3-Hop</option>
+        <!-- Center Stage: Control Ribbon + ISA-101 Live SVG Schematic + Sparkline Strip -->
+        <section class="twin-center">
+          <div class="twin-ribbon">
+            <div class="twin-ribbon-group">
+              <button id="twin-btn-play-pause" type="button" class="wb-btn wb-btn-sm wb-btn-ghost">⏸ Pause</button>
+              <select id="twin-scenario-select" class="wb-select wb-select-sm" aria-label="Inject Fault Scenario">
+                <option value="normal">Normal Baseline</option>
+                <option value="pump_cavitation">Fault: Pump Cavitation</option>
+                <option value="hx_tube_fouling">Fault: HX Tube Fouling</option>
+                <option value="overpressure_relief">Fault: Overpressure → Relief</option>
+                <option value="valve_interlock_violation">Fault: Valve / Interlock Violation</option>
+                <option value="cooling_loss">Fault: Loss of Cooling</option>
+                <option value="filter_clogging">Fault: Filter / Demin Clogging</option>
               </select>
-              <label class="wb-check wb-xs">
-                <input type="checkbox" id="graph-lineage-toggle" checked />
-                <span>Lineage</span>
-              </label>
+              <button id="twin-btn-reset-nominal" type="button" class="wb-btn wb-btn-sm wb-btn-ghost">Reset Nominal</button>
+              <button id="twin-btn-whatif-mode" type="button" class="wb-btn wb-btn-sm wb-btn-ghost" title="Toggle click-to-isolate What-If Blast Radius mode">⚡ What-If Isolate</button>
+            </div>
+            <div class="twin-ribbon-group">
+              <select id="twin-source-filter" class="wb-select wb-select-sm" aria-label="Data Source Filter" title="Auto: uses live SCADA when pushed via API, otherwise shared simulator persisted to Spanner (24h TTL)">
+                <option value="auto">Source: Auto</option>
+                <option value="LIVE_INGEST">Source: Real SCADA Only</option>
+                <option value="SIMULATED">Source: Simulated Only</option>
+              </select>
+              <button id="twin-zoom-out" type="button" class="wb-icon-btn wb-icon-btn-xs" title="Zoom Out">−</button>
+              <button id="twin-zoom-reset" type="button" class="wb-icon-btn wb-icon-btn-xs" title="Reset View">Fit</button>
+              <button id="twin-zoom-in" type="button" class="wb-icon-btn wb-icon-btn-xs" title="Zoom In">+</button>
             </div>
           </div>
 
-          <div id="insp-pane-graph" class="wb-inspector-body active">
-            <div id="graph-canvas-wrap" class="wb-graph-wrap">
-              <svg id="graph-svg" class="wb-graph-svg"></svg>
-              <div id="graph-status-pill" class="wb-graph-pill">Select a tag to visualize graph</div>
-            </div>
+          <div class="twin-canvas-bar wb-xs wb-muted">
+            <span id="twin-canvas-meta">Compiling dynamic ISA-101 schematic from Cloud Spanner...</span>
+            <span class="twin-legend">
+              <span><i class="twin-dot ok"></i>Normal (ISA-101)</span>
+              <span><i class="twin-dot drift"></i>T2 Drift/ML</span>
+              <span><i class="twin-dot warn"></i>Warning</span>
+              <span><i class="twin-dot crit"></i>High/Critical</span>
+              <span><i class="twin-dot iso"></i>Isolated</span>
+            </span>
           </div>
 
-          <div id="insp-pane-dossier" class="wb-inspector-body">
-            <div id="dossier-content" class="wb-dossier">
-              <div class="wb-empty">Select an equipment tag or concept to inspect parameters &amp; PDF lineage.</div>
-            </div>
+          <div class="twin-canvas-wrap">
+            <svg id="twin-schematic-svg" class="twin-schematic-svg" role="img" aria-label="ISA-101 Live Digital Twin P&amp;ID Schematic"></svg>
           </div>
 
-          <div id="insp-pane-catalog" class="wb-inspector-body">
-            <div id="catalog-content" class="wb-dossier">
-              <div class="wb-empty">Select an equipment, instrument, or graph node to inspect Cloud Spanner governance &amp; Dataplex catalog lineage.</div>
+          <!-- Bottom Live Trend & Historical Envelope Strip -->
+          <div class="twin-sparkline-dock">
+            <div class="twin-sparkline-head">
+              <div class="twin-sparkline-left">
+                <span id="twin-sparkline-asset-badge" class="twin-sparkline-asset-badge">Selected Equipment</span>
+                <span id="twin-sparkline-title" class="wb-xs">Select an equipment node to view ±2σ envelope</span>
+                <div id="twin-sparkline-pills" class="twin-sparkline-pills"></div>
+              </div>
+              <div class="twin-window-switcher" role="group" aria-label="Historical Time Window">
+                <button type="button" class="twin-win-btn active" data-twin-window="60s">Live 60s</button>
+                <button type="button" class="twin-win-btn" data-twin-window="15m">15m</button>
+                <button type="button" class="twin-win-btn" data-twin-window="1h">1h</button>
+                <button type="button" class="twin-win-btn" data-twin-window="24h">24h</button>
+              </div>
+            </div>
+            <svg id="twin-sparkline-svg" class="twin-sparkline-svg" role="img" aria-label="Sensor Trend and Operating Envelope"></svg>
+          </div>
+        </section>
+
+        <!-- Right Context Studio: Alarms | Asset Faceplate | Read-Only AI Advisory -->
+        <aside class="twin-studio" aria-label="Digital Twin Alarms, Faceplate and AI Advisory">
+          <div class="twin-studio-tabs" role="tablist">
+            <button type="button" class="twin-studio-tab active" data-twin-studio-tab="alarms" role="tab" aria-selected="true">
+              Alarms <span id="twin-alarm-count" class="wb-count">0</span>
+            </button>
+            <button type="button" class="twin-studio-tab" data-twin-studio-tab="faceplate" role="tab" aria-selected="false" title="Inspect selected equipment sensors, Spanner rules, and PDF citations">
+              Equipment Details
+            </button>
+            <button type="button" class="twin-studio-tab" data-twin-studio-tab="advisory" role="tab" aria-selected="false">
+              AI Advisory
+            </button>
+          </div>
+
+          <div class="twin-studio-panel active" data-twin-studio-panel="alarms" id="twin-studio-alarms">
+            <div id="twin-alarms-body" class="twin-scroll-body"></div>
+          </div>
+
+          <div class="twin-studio-panel" data-twin-studio-panel="faceplate" id="twin-studio-faceplate">
+            <div id="twin-faceplate-body" class="twin-scroll-body"></div>
+          </div>
+
+          <div class="twin-studio-panel" data-twin-studio-panel="advisory" id="twin-studio-advisory">
+            <div class="twin-saif-banner">
+              <strong>READ-ONLY ADVISORY (SAIF 2.0)</strong> — Grounded in Cloud Spanner Graph &amp; PDFs. Zero autonomous plant actuation.
+            </div>
+            <div id="twin-whatif-blast-summary"></div>
+            <div class="twin-advisory-form">
+              <input id="twin-advisory-question" type="text" class="wb-input" placeholder="Optional engineering question for Gemini 4 RCA..." autocomplete="off" />
+              <button id="twin-btn-run-diagnose" type="button" class="wb-btn wb-btn-sm wb-btn-primary">✨ Diagnose</button>
+            </div>
+            <div id="twin-advisory-status" class="wb-xs wb-muted" style="padding:0 12px 6px">Default: Gemini 4 Hydrogen (MEDIUM → LOW fallback)</div>
+            <div id="twin-advisory-output" class="twin-scroll-body twin-advisory-md">
+              <div class="wb-empty-note">Click <strong>✨ Diagnose</strong> on any active alarm or above to run grounded Spanner Graph-RAG Root Cause Analysis.</div>
             </div>
           </div>
         </aside>
@@ -282,11 +562,11 @@
       <div class="wb-drawer-head">
         <div>
           <strong>Cloud Run Pipeline Jobs</strong>
-          <span class="wb-muted wb-xs" id="jobs-drawer-subtitle">okf-pipeline-job</span>
+          <span class="wb-muted wb-xs mono" id="jobs-drawer-subtitle" style="display:block">okf-pipeline-job</span>
         </div>
         <div class="wb-action-group">
-          <button id="btn-refresh-jobs" class="wb-icon-btn" title="Refresh jobs">&#x21bb;</button>
-          <button id="btn-close-jobs" class="wb-icon-btn" aria-label="Close Jobs Drawer">&times;</button>
+          <button id="btn-refresh-jobs" class="wb-icon-btn wb-icon-btn-xs" title="Refresh jobs">&#x21bb;</button>
+          <button id="btn-close-jobs" class="wb-icon-btn wb-icon-btn-xs" aria-label="Close Jobs Drawer">&times;</button>
         </div>
       </div>
       <div id="jobs-list" class="wb-jobs-list">
@@ -294,7 +574,7 @@
       </div>
     </aside>
 
-    <!-- Interactive Launcher & Explainer Modal for Batch Extract + Sync (Cloud Run Job) -->
+    <!-- Batch Extract + Sync (Cloud Run Job) Modal -->
     <div id="batch-modal-backdrop" class="wb-backdrop hidden"></div>
     <div id="batch-job-modal" class="wb-modal wb-modal-info hidden" role="dialog" aria-modal="true" aria-labelledby="batch-modal-title">
       <div class="wb-popover-head">
@@ -346,7 +626,7 @@
           <button id="btn-job-sync" class="wb-btn wb-btn-secondary wb-btn-sm" type="button" title="Skip PDF extraction and sync already-extracted GCS OKF Markdown into Spanner">
             Sync Existing OKF &rarr; Spanner Only
           </button>
-          <button id="btn-job-purge-modal" class="wb-btn wb-btn-danger-ghost wb-btn-sm" type="button" title="Destructive Spanner Purge & Reload (requires typed HITL confirmation)">
+          <button id="btn-job-purge-modal" class="wb-btn wb-btn-danger-ghost wb-btn-sm" type="button" title="Destructive Spanner Purge &amp; Reload (requires typed HITL confirmation)">
             Purge &amp; Reload (HITL)
           </button>
         </div>
@@ -405,7 +685,7 @@
       </div>
       <div class="wb-modal-explainer">
         <p class="wb-xs" style="margin-bottom:4px">
-          <strong>Target Document:</strong> <code id="interactive-sync-target">—</code>
+          <strong>Target Document:</strong> <code id="interactive-sync-target">&mdash;</code>
         </p>
         <p class="wb-xs wb-muted" style="margin-bottom:0">
           <strong>Model:</strong> <code id="interactive-sync-model">gemini-4-carbon</code> · Runs as a timeout-resilient background job with live per-page vision &amp; tool telemetry.
@@ -446,7 +726,7 @@
       </div>
     </div>
 
-    <!-- Subtle Toast Notification Stack -->
+    <!-- Toast Notification Stack -->
     <div id="toast-container" class="wb-toasts" aria-live="polite"></div>
   </div>
 

@@ -501,10 +501,10 @@ def test_openlineage_run_ids_are_dynamic_uuids(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(lineage_mod, "LineageClient", FakeLineageClient)
     syncer = DataplexCatalogAndLineageSync(project_id="engineering-kg-demo")
-    assert syncer._emit_openlineage_events() == 2
-    assert syncer._emit_openlineage_events() == 2
-    assert len(emitted_ids) == 4
-    assert len(set(emitted_ids)) == 4
+    assert syncer._emit_openlineage_events() == 3
+    assert syncer._emit_openlineage_events() == 3
+    assert len(emitted_ids) == 6
+    assert len(set(emitted_ids)) == 6
     for rid in emitted_ids:
         uuid.UUID(rid)
 

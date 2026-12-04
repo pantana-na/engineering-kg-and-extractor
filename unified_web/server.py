@@ -17,10 +17,12 @@ Implements SPEC-20261120-UNIFIED-WORKBENCH-V2.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 import uuid
@@ -35,6 +37,7 @@ from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, 
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from google.adk.agents import Agent
+from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.runners import InMemoryRunner, Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
@@ -48,11 +51,22 @@ from extracter_agent.agent.guardrails import (
     before_agent_callback,
     check_prompt_security,
 )
-from extracter_agent.agent.orchestrator import create_extracter_agent
+from extracter_agent.agent.orchestrator import (
+    EXTRACTER_FALLBACK_MODEL,
+    EXTRACTER_FALLBACK_THINKING_LEVEL,
+    create_extracter_agent,
+    get_extracter_max_llm_calls,
+    is_deadline_exceeded_error,
+)
 from extracter_agent.config import get_config as get_extracter_config
 from extracter_agent.deploy_config import get_safe_cloud_run_posture
 from extracter_agent.models.intent import IntentCategory
+from extracter_agent.okf.indexer import generate_bundle_indexes
 from extracter_agent.pdf.processor import (
+    build_pdf_slice_prompt,
+    compute_pdf_page_slices,
+    get_extracter_slice_max_pages,
+    get_pdf_metadata,
     get_raw_mime_type,
     is_supported_raw_file,
     multimodal_execution_context,
@@ -103,11 +117,15 @@ from unified_web.jobs import JOB_DISPATCHER, PipelineJobDispatcher, UpstreamJobS
 from unified_web.manifest import MANIFEST_STORE, BundleManifestStore
 from unified_web.models import (
     GEMINI_MODEL_CATALOG,
+    TWIN_FALLBACK_MODEL,
+    TWIN_FALLBACK_THINKING_LEVEL,
     ModelCatalogResponse,
     PipelineJobRequest,
     get_allowed_gemini_models,
     get_default_extracter_model,
     get_default_query_model,
+    get_default_twin_model,
+    get_twin_thinking_level,
     validate_gemini_model,
 )
 from unified_web.security import (
@@ -117,6 +135,16 @@ from unified_web.security import (
     enforce_purge_hitl_gate,
     resolve_request_principal,
 )
+from unified_web.twin.engine import DigitalTwinEngine
+from unified_web.twin.models import (
+    ALLOWED_FAULT_SCENARIOS,
+    AlarmAckRequest,
+    DataSourceMode,
+    FaultScenarioRequest,
+    TwinDiagnoseRequest,
+    TwinRuleUpdateRequest,
+    WhatIfIsolationRequest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +153,89 @@ REPO_ROOT = PACKAGE_DIR.parent
 STATIC_DIR = PACKAGE_DIR / "static"
 
 _FOCUS_TAG_SAFE_RE = re.compile(r"^[A-Za-z0-9_./:\- ()]{1,128}$")
+
+
+class OkfGcsHydrationError(RuntimeError):
+    """Raised when an on-demand OKF Markdown fetch from GCS fails due to upstream outage."""
+
+
+def _validate_okf_concept_id(concept_id: str, bundle_dir: Path) -> tuple[str, Path]:
+    """Validate and resolve a concept_id strictly inside bundle_dir (anti-path-traversal)."""
+    raw = (concept_id or "").strip()
+    if (
+        not raw
+        or ".." in raw
+        or raw.startswith("/")
+        or "\\" in raw
+        or "\x00" in raw
+        or any(ord(ch) < 32 for ch in raw)
+    ):
+        raise ValueError("Invalid concept_id.")
+    clean_id = raw.removesuffix(".md").strip("/")
+    if not clean_id or ".." in clean_id.split("/"):
+        raise ValueError("Invalid concept_id.")
+    bundle_root = bundle_dir.resolve()
+    target_md = (bundle_root / f"{clean_id}.md").resolve()
+    if not target_md.is_relative_to(bundle_root):
+        raise ValueError("Invalid concept_id path traversal.")
+    return clean_id, target_md
+
+
+def _download_okf_md_from_gcs(concept_id: str, bundle_dir: Path) -> Path | None:
+    """Fetch a single missing OKF `.md` concept from GCS on-demand and cache it atomically.
+
+    Returns:
+      - Path to the hydrated local `.md` file if found in GCS
+      - None if the blob does not exist in GCS (caller returns 404)
+    Raises:
+      - ValueError on invalid/traversal concept_id
+      - OkfGcsHydrationError on transient GCS network/permission failures (caller returns 503)
+    """
+    clean_id, target_md = _validate_okf_concept_id(concept_id, bundle_dir)
+    cfg = get_extracter_config()
+    if not cfg.use_gcs_storage or not cfg.destination_gcs_bucket:
+        return None
+
+    t0 = time.monotonic()
+    prefix = cfg.destination_gcs_prefix.strip("/")
+    blob_name = f"{prefix}/{clean_id}.md" if prefix else f"{clean_id}.md"
+    try:
+        from google.cloud import storage
+
+        client = storage.Client(project=cfg.google_cloud_project)
+        bucket = client.bucket(cfg.destination_gcs_bucket)
+        blob = bucket.blob(blob_name)
+        if not blob.exists(timeout=15):
+            return None
+
+        target_md.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".tmp_okf_", suffix=".tmp", dir=str(target_md.parent)
+        )
+        os.close(fd)
+        try:
+            blob.download_to_filename(tmp_name, timeout=15)
+            os.replace(tmp_name, target_md)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        logger.info(
+            "okf_md_gcs_fallback concept_id=%s elapsed_ms=%d bucket=%s",
+            clean_id,
+            elapsed_ms,
+            cfg.destination_gcs_bucket,
+        )
+        return target_md
+    except Exception as exc:
+        logger.warning("okf_md_gcs_error concept_id=%s error=%s", clean_id, exc)
+        raise OkfGcsHydrationError(
+            f"GCS unavailable while hydrating OKF concept '{clean_id}': {exc}"
+        ) from exc
 
 
 class BoundedTTLCache:
@@ -226,6 +337,7 @@ class UnifiedWorkbenchState:
             window_seconds=60.0,
         )
         self._last_invalidated_sync_id: str = ""
+        self._twin_engine: DigitalTwinEngine | None = None
 
     def get_repo(self) -> SpannerGraphRepository:
         if self._repo is None:
@@ -234,39 +346,61 @@ class UnifiedWorkbenchState:
             set_active_spanner_repository(self._repo)
         return self._repo
 
+    def get_twin_engine(self) -> DigitalTwinEngine:
+        if self._twin_engine is None:
+            self._twin_engine = DigitalTwinEngine(self.get_repo())
+        return self._twin_engine
+
     def invalidate_spanner_caches(self) -> None:
         self.hierarchy_cache.clear()
         self.concept_cache.clear()
         self.graph_cache.clear()
         self.catalog_cache.clear()
+        if self._twin_engine is not None:
+            self._twin_engine.invalidate_grounding()
 
 
 def _create_instrumented_query_agent(
     *,
     model_name: str,
     wrap_tool: Any,
+    thinking_level: str | None = None,
 ) -> Agent:
     from google.adk.models.google_llm import Gemini
 
+    http_timeout_ms = int(os.getenv("QUERY_LLM_HTTP_TIMEOUT_MS", "120000"))
+    resolved_thinking = (
+        (thinking_level or os.getenv("QUERY_THINKING_LEVEL", "MEDIUM")).strip().upper() or "MEDIUM"
+    )
     retry_opts = types.HttpRetryOptions(
-        attempts=5,
+        attempts=2,
         initial_delay=2.0,
         exp_base=2.0,
         http_status_codes=[429, 500, 502, 503, 504],
+    )
+    http_opts = types.HttpOptions(
+        timeout=http_timeout_ms,
+        retry_options=retry_opts,
     )
     use_vertex = (
         os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1")
         or os.getenv("GOOGLE_GENAI_USE_ENTERPRISE", "").lower() in ("true", "1")
     )
     gemini_loc = os.getenv("GEMINI_LOCATION", "global")
+    client_kwargs: dict[str, Any] = {"http_options": http_opts}
+    if use_vertex:
+        client_kwargs["location"] = gemini_loc
     llm_model = Gemini(
         model=model_name,
         retry_options=retry_opts,
-        client_kwargs={"location": gemini_loc} if use_vertex else None,
+        client_kwargs=client_kwargs,
     )
     return Agent(
         name="okf_spanner_query_agent_v2",
         model=llm_model,
+        generate_content_config=types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_level=resolved_thinking),
+        ),
         description="Unified OKF Spanner Graph-RAG & Data Lineage Query Agent (v2)",
         instruction=QUERY_ORCHESTRATOR_INSTRUCTIONS,
         tools=[
@@ -301,6 +435,30 @@ def create_unified_app(
     if repo is not None:
         set_active_spanner_repository(repo)
 
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        cfg = get_extracter_config()
+        if cfg.use_gcs_storage and not os.getenv("PYTEST_CURRENT_TEST"):
+            def _background_warmup_okf_bundle() -> None:
+                t0 = time.monotonic()
+                try:
+                    res = sync_bundle_from_gcs(force=False)
+                    logger.info(
+                        "okf_warmup_complete downloaded=%s remote=%s elapsed_ms=%d",
+                        res.get("downloaded_count", 0),
+                        res.get("remote_md_count", 0),
+                        int((time.monotonic() - t0) * 1000),
+                    )
+                except Exception as exc:
+                    logger.debug("Non-blocking OKF background warmup skipped: %s", exc)
+
+            threading.Thread(
+                target=_background_warmup_okf_bundle,
+                name="okf-gcs-warmup",
+                daemon=True,
+            ).start()
+        yield
+
     app = FastAPI(
         title="OKF Engineering Knowledge Workbench v2",
         version="2.0.0",
@@ -308,6 +466,7 @@ def create_unified_app(
             "Unified Tabbed Workbench combining OKF Extractor Studio, Parameterized Cloud Run Pipeline Jobs, "
             "Selectable Gemini 4 Models, and High-Scale Cloud Spanner Graph-RAG & Lineage Retrieval."
         ),
+        lifespan=_lifespan,
     )
     app.state.workbench = state
 
@@ -367,12 +526,14 @@ def create_unified_app(
             "defaults": {
                 "extractor": get_default_extracter_model(),
                 "query": get_default_query_model(),
+                "twin": get_default_twin_model(),
             },
             "spanner_instance": repo_inst.instance_id,
             "spanner_database": repo_inst.database_id,
             "spanner_embedding_mode": repo_inst.native_embedding_mode,
             "gcs_bucket": f"gs://{cfg.destination_gcs_bucket}",
             "pipeline_job_name": state.job_dispatcher._get_job_name(),
+            "digital_twin": state.get_twin_engine().get_health_summary(),
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -385,6 +546,7 @@ def create_unified_app(
             defaults={
                 "extractor": get_default_extracter_model(),
                 "query": get_default_query_model(),
+                "twin": get_default_twin_model(),
             },
             location=os.getenv("GEMINI_LOCATION", "global"),
         )
@@ -463,6 +625,56 @@ def create_unified_app(
             since_version=since_version,
             force_gcs=force_gcs,
         )
+
+    @app.get("/api/raw-pdf/metadata", response_class=JSONResponse)
+    async def get_raw_document_metadata(
+        subfolder: str = Query(..., min_length=1),
+        filename: str = Query(..., min_length=1),
+    ) -> dict[str, Any]:
+        """Return lightweight document metadata (page_count, Map-Reduce slice estimate, batch recommendation)."""
+        if subfolder not in ALLOWED_RAW_SUBFOLDERS:
+            raise HTTPException(status_code=400, detail="Invalid raw document subfolder.")
+        if ".." in filename or filename.startswith("/") or "\\" in filename or "\x00" in filename:
+            raise HTTPException(status_code=400, detail="Invalid filename path.")
+        if not is_supported_raw_file(filename):
+            raise HTTPException(status_code=400, detail="Unsupported raw document format.")
+
+        cfg = get_extracter_config()
+        raw_dir = cfg.reference_raw_dir
+        if not raw_dir.is_absolute():
+            raw_dir = (REPO_ROOT / raw_dir).resolve()
+        target = (raw_dir / subfolder / filename).resolve()
+        if not target.is_relative_to(raw_dir.resolve()):
+            raise HTTPException(status_code=400, detail="Invalid filename path.")
+
+        if not target.is_file() and cfg.use_gcs_storage:
+            downloaded = await asyncio.to_thread(
+                _download_pdf_from_gcs, pdf_filename=filename, subfolder=subfolder
+            )
+            downloaded_path = downloaded[0] if isinstance(downloaded, tuple) else downloaded
+            if downloaded_path and downloaded_path.is_file():
+                target = downloaded_path
+
+        if not target.is_file() or not is_supported_raw_file(target):
+            raise HTTPException(status_code=404, detail="Raw document not found.")
+
+        meta = await asyncio.to_thread(get_pdf_metadata, target)
+        page_count = int(meta.get("page_count") or 0)
+        slice_size = get_extracter_slice_max_pages()
+        slices = compute_pdf_page_slices(page_count, slice_size) if target.suffix.lower() == ".pdf" else []
+        batch_threshold = int(os.getenv("EXTRACTER_BATCH_RECOMMEND_PAGES", "40"))
+        return {
+            "status": "success",
+            "subfolder": subfolder,
+            "file_name": target.name,
+            "page_count": page_count,
+            "file_size_bytes": int(meta.get("file_size_bytes") or 0),
+            "slice_size": slice_size,
+            "slice_count": len(slices),
+            "will_use_map_reduce": len(slices) > 1,
+            "recommend_batch": bool(target.suffix.lower() == ".pdf" and page_count > batch_threshold),
+            "batch_recommend_threshold_pages": batch_threshold,
+        }
 
     @app.get("/api/raw-pdf/{subfolder}/{filename:path}")
     @app.get("/api/demo/raw-pdf/{subfolder}/{filename:path}")
@@ -632,12 +844,37 @@ def create_unified_app(
     @app.get("/api/okf/{concept_id:path}", response_class=JSONResponse)
     @app.get("/api/extractor/okf/{concept_id:path}", response_class=JSONResponse)
     async def get_okf_concept(concept_id: str) -> dict[str, Any]:
-        if ".." in concept_id or concept_id.startswith("/") or "\\" in concept_id:
-            raise HTTPException(status_code=400, detail="Invalid concept_id.")
         bundle_dir = ensure_bundle_seeded()
-        clean_id = concept_id.removesuffix(".md")
-        target_md = (bundle_dir / f"{clean_id}.md").resolve()
-        if not target_md.is_relative_to(bundle_dir.resolve()) or not target_md.is_file():
+        try:
+            clean_id, target_md = _validate_okf_concept_id(concept_id, bundle_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        cache_source = "local"
+        if not target_md.is_file():
+            cfg = get_extracter_config()
+            if cfg.use_gcs_storage:
+                try:
+                    hydrated = await asyncio.to_thread(
+                        _download_okf_md_from_gcs, clean_id, bundle_dir
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                except OkfGcsHydrationError as exc:
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
+                            "component": "gcs_storage",
+                            "retryable": True,
+                            "detail": str(exc),
+                        },
+                    )  # type: ignore[return-value]
+                if hydrated and hydrated.is_file():
+                    target_md = hydrated
+                    cache_source = "gcs_on_demand"
+
+        if not target_md.is_file():
             raise HTTPException(status_code=404, detail=f"OKF concept '{clean_id}' not found.")
 
         raw_md = target_md.read_text(encoding="utf-8", errors="replace")
@@ -659,6 +896,7 @@ def create_unified_app(
         return {
             "status": "success",
             "concept_id": clean_id,
+            "cache_source": cache_source,
             "frontmatter": insp.get("frontmatter", {}),
             "sources": sources,
             "resolved_pdf_sources": resolved_pdfs,
@@ -721,9 +959,12 @@ def create_unified_app(
                         }
                     )
 
-                async def _run_adk() -> str:
+                async def _run_adk(run_model: str, run_thinking_level: str | None = None) -> str:
                     runner = InMemoryRunner(
-                        agent=create_extracter_agent(model_name=resolved_model),
+                        agent=create_extracter_agent(
+                            model_name=run_model,
+                            thinking_level=run_thinking_level,
+                        ),
                         app_name="extracter_agent_v2",
                     )
                     sess = await runner.session_service.create_session(
@@ -732,8 +973,16 @@ def create_unified_app(
                     msg = types.Content(role="user", parts=[types.Part.from_text(text=effective_prompt)])
                     texts: list[str] = []
                     async for ev in runner.run_async(
-                        user_id="workbench_user", session_id=sess.id, new_message=msg
+                        user_id="workbench_user",
+                        session_id=sess.id,
+                        new_message=msg,
+                        run_config=RunConfig(
+                            streaming_mode=StreamingMode.SSE,
+                            max_llm_calls=get_extracter_max_llm_calls(),
+                        ),
                     ):
+                        if getattr(ev, "partial", False):
+                            continue
                         if ev.content and ev.content.parts:
                             for part in ev.content.parts:
                                 if getattr(part, "function_call", None):
@@ -745,11 +994,50 @@ def create_unified_app(
                                             "detail": f"Executed {fc.name}({dict(fc.args or {})})",
                                         }
                                     )
-                                if part.text:
+                                if getattr(part, "text", None) and not getattr(part, "thought", False):
                                     texts.append(part.text)
                     return "\n".join(texts).strip()
 
-                llm_summary = asyncio.run(_run_adk())
+                async def _run_adk_with_fallback() -> str:
+                    nonlocal resolved_model
+                    try:
+                        return await _run_adk(resolved_model)
+                    except Exception as exc:
+                        primary_thinking = (
+                            os.getenv("EXTRACTER_THINKING_LEVEL", "MEDIUM").strip().upper() or "MEDIUM"
+                        )
+                        can_fallback = (
+                            resolved_model != EXTRACTER_FALLBACK_MODEL
+                            or primary_thinking != EXTRACTER_FALLBACK_THINKING_LEVEL
+                        )
+                        if not (can_fallback and is_deadline_exceeded_error(exc)):
+                            raise
+                        logger.warning(
+                            "ADK extractor (%s, %s) hit 504 DEADLINE_EXCEEDED; falling back to %s (%s): %s",
+                            resolved_model,
+                            primary_thinking,
+                            EXTRACTER_FALLBACK_MODEL,
+                            EXTRACTER_FALLBACK_THINKING_LEVEL,
+                            exc,
+                        )
+                        _record(
+                            {
+                                "step": "ADK // FALLBACK",
+                                "tool": "extracter_orchestrator",
+                                "detail": (
+                                    f"504 DEADLINE_EXCEEDED on {resolved_model} ({primary_thinking}); "
+                                    f"automatically retrying with {EXTRACTER_FALLBACK_MODEL} "
+                                    f"({EXTRACTER_FALLBACK_THINKING_LEVEL})."
+                                ),
+                            }
+                        )
+                        resolved_model = EXTRACTER_FALLBACK_MODEL
+                        return await _run_adk(
+                            EXTRACTER_FALLBACK_MODEL,
+                            EXTRACTER_FALLBACK_THINKING_LEVEL,
+                        )
+
+                llm_summary = asyncio.run(_run_adk_with_fallback())
             finally:
                 if prev_out is None:
                     os.environ.pop("OUTPUT_BUNDLE_DIR", None)
@@ -944,6 +1232,7 @@ def create_unified_app(
         resolved_model: str,
         effective_prompt: str,
         emit_fn: Any,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Execute full interactive extraction (+ GCS & Spanner sync) inside a dedicated worker thread.
 
@@ -1071,29 +1360,54 @@ def create_unified_app(
                     def _on_pdf_progress(ev_dict: dict[str, Any]) -> None:
                         emit_fn("step", dict(ev_dict))
 
-                    async def _worker_coro() -> str:
+                    max_llm_calls = get_extracter_max_llm_calls()
+                    slice_max_pages = get_extracter_slice_max_pages()
+
+                    async def _worker_coro(
+                        run_model: str,
+                        run_prompt: str,
+                        run_thinking_level: str | None = None,
+                    ) -> str:
                         nonlocal tool_counter, t_cursor
                         runner = InMemoryRunner(
-                            agent=create_extracter_agent(model_name=resolved_model),
+                            agent=create_extracter_agent(
+                                model_name=run_model,
+                                thinking_level=run_thinking_level,
+                            ),
                             app_name="extracter_agent_v2_stream",
                         )
                         sess = await runner.session_service.create_session(
                             app_name="extracter_agent_v2_stream",
                             user_id="workbench_user",
                         )
-                        msg = types.Content(role="user", parts=[types.Part.from_text(text=effective_prompt)])
+                        msg = types.Content(role="user", parts=[types.Part.from_text(text=run_prompt)])
                         texts: list[str] = []
                         pending_by_id: dict[str, tuple[dict[str, Any], float]] = {}
                         pending_by_name: dict[str, list[tuple[dict[str, Any], float]]] = {}
 
+                        saw_partial_text = False
                         async for ev in runner.run_async(
                             user_id="workbench_user",
                             session_id=sess.id,
                             new_message=msg,
+                            run_config=RunConfig(
+                                streaming_mode=StreamingMode.SSE,
+                                max_llm_calls=max_llm_calls,
+                            ),
                         ):
+                            if cancel_event and cancel_event.is_set():
+                                break
                             if not (ev.content and ev.content.parts):
                                 continue
+                            is_partial = bool(getattr(ev, "partial", False))
                             for part in ev.content.parts:
+                                if is_partial:
+                                    if getattr(part, "text", None) and not getattr(part, "thought", False):
+                                        saw_partial_text = True
+                                        texts.append(part.text)
+                                        emit_fn("token", {"text": part.text})
+                                    continue
+
                                 fc = getattr(part, "function_call", None)
                                 if fc is not None:
                                     tool_counter += 1
@@ -1151,9 +1465,12 @@ def create_unified_app(
                                             }
                                         )
 
-                                if getattr(part, "text", None):
-                                    texts.append(part.text)
-                                    emit_fn("token", {"text": part.text})
+                                if getattr(part, "text", None) and not getattr(part, "thought", False):
+                                    if not saw_partial_text:
+                                        texts.append(part.text)
+                                        emit_fn("token", {"text": part.text})
+                            if not is_partial:
+                                saw_partial_text = False
 
                         for leftover_list in pending_by_name.values():
                             for tc_rec, t_call in leftover_list:
@@ -1162,13 +1479,176 @@ def create_unified_app(
                                     tc_rec.update({"status": "COMPLETED", "duration_ms": dur})
                                     emit_fn("tool_call", dict(tc_rec))
 
-                        return "\n".join(texts).strip()
+                        return "".join(texts).strip()
+
+                    interactive_timeout_s = float(
+                        os.getenv("EXTRACTER_INTERACTIVE_TIMEOUT_SECONDS", "1800")
+                    )
+                    per_slice_timeout_s = float(
+                        os.getenv("EXTRACTER_SLICE_TIMEOUT_SECONDS", "720")
+                    )
+
+                    # R2/R7: Detect target PDF page count to trigger deterministic 20-page Map-Reduce slicing (>20p)
+                    target_total_pages = 0
+                    if pdf_name and pdf_name.lower().endswith(".pdf"):
+                        try:
+                            cfg_slice = get_extracter_config()
+                            raw_root = cfg_slice.reference_raw_dir
+                            if not raw_root.is_absolute():
+                                raw_root = (REPO_ROOT / raw_root).resolve()
+                            local_pdf = (raw_root / pdf_sub / pdf_name).resolve()
+                            if not local_pdf.is_file() and cfg_slice.use_gcs_storage:
+                                dl_path, _ = _download_pdf_from_gcs(pdf_name, pdf_sub)
+                                if dl_path and dl_path.is_file():
+                                    local_pdf = dl_path
+                            if local_pdf.is_file():
+                                target_total_pages = int(get_pdf_metadata(local_pdf).get("page_count") or 0)
+                        except Exception as meta_exc:
+                            logger.debug("Page count pre-check notice for %s/%s: %s", pdf_sub, pdf_name, meta_exc)
+
+                    page_slices = (
+                        compute_pdf_page_slices(target_total_pages, slice_max_pages)
+                        if target_total_pages > slice_max_pages
+                        else []
+                    )
+
+                    async def _run_single_slice_with_504_fallback(
+                        slice_prompt: str,
+                        slice_label: str = "",
+                    ) -> str:
+                        nonlocal resolved_model
+                        try:
+                            return await _worker_coro(resolved_model, slice_prompt)
+                        except Exception as exc:
+                            if cancel_event and cancel_event.is_set():
+                                return ""
+                            primary_thinking = (
+                                os.getenv("EXTRACTER_THINKING_LEVEL", "MEDIUM").strip().upper()
+                                or "MEDIUM"
+                            )
+                            can_fallback = (
+                                resolved_model != EXTRACTER_FALLBACK_MODEL
+                                or primary_thinking != EXTRACTER_FALLBACK_THINKING_LEVEL
+                            )
+                            if not (can_fallback and is_deadline_exceeded_error(exc)):
+                                raise
+                            logger.warning(
+                                "Interactive ADK extractor (%s, %s) hit 504 DEADLINE_EXCEEDED %s; "
+                                "retrying with %s (%s): %s",
+                                resolved_model,
+                                primary_thinking,
+                                slice_label,
+                                EXTRACTER_FALLBACK_MODEL,
+                                EXTRACTER_FALLBACK_THINKING_LEVEL,
+                                exc,
+                            )
+                            fb_step = {
+                                "step_id": f"adk-fallback-{len(steps)}",
+                                "step_index": len(steps),
+                                "phase": "ADK // FALLBACK",
+                                "title": (
+                                    f"{resolved_model} ({primary_thinking}) -> "
+                                    f"{EXTRACTER_FALLBACK_MODEL} ({EXTRACTER_FALLBACK_THINKING_LEVEL})"
+                                    + (f" [{slice_label}]" if slice_label else "")
+                                ),
+                                "status": "COMPLETED",
+                                "duration_ms": 0.0,
+                                "detail": (
+                                    f"Vertex AI returned 504 DEADLINE_EXCEEDED on {resolved_model}; "
+                                    f"automatically retrying OKF synthesis with {EXTRACTER_FALLBACK_MODEL} "
+                                    f"(thinking_level={EXTRACTER_FALLBACK_THINKING_LEVEL}). "
+                                    "Cached vision pages remain in GCS."
+                                ),
+                            }
+                            steps.append(fb_step)
+                            emit_fn("step", dict(fb_step))
+                            resolved_model = EXTRACTER_FALLBACK_MODEL
+                            return await _worker_coro(
+                                EXTRACTER_FALLBACK_MODEL,
+                                slice_prompt,
+                                EXTRACTER_FALLBACK_THINKING_LEVEL,
+                            )
+
+                    async def _run_all_slices() -> str:
+                        if not page_slices:
+                            return await _run_single_slice_with_504_fallback(effective_prompt)
+
+                        slice_summaries: list[str] = []
+                        total_s = len(page_slices)
+                        rel_label = f"{pdf_sub}/{pdf_name}" if pdf_sub else str(pdf_name)
+                        for s_idx, (s_start, s_count) in enumerate(page_slices, start=1):
+                            if cancel_event and cancel_event.is_set():
+                                break
+                            s_end = min(target_total_pages, s_start + s_count - 1)
+                            s_label = f"Slice {s_idx}/{total_s} (Pages {s_start}-{s_end}/{target_total_pages})"
+                            t_sl0 = time.perf_counter()
+                            sl_step = {
+                                "step_id": f"mr-slice-{s_idx}",
+                                "step_index": len(steps),
+                                "phase": "MAP-REDUCE // SLICE",
+                                "title": s_label,
+                                "status": "RUNNING",
+                                "duration_ms": None,
+                                "detail": f"Extracting & checkpointing pages {s_start}-{s_end} via merge_existing=True...",
+                            }
+                            emit_fn("step", dict(sl_step))
+                            s_prompt = build_pdf_slice_prompt(
+                                base_prompt=effective_prompt,
+                                rel_path=rel_label,
+                                start_page=s_start,
+                                max_pages=s_count,
+                                total_pages=target_total_pages,
+                                slice_index=s_idx,
+                                total_slices=total_s,
+                            )
+                            part_summary = await asyncio.wait_for(
+                                _run_single_slice_with_504_fallback(s_prompt, slice_label=s_label),
+                                timeout=min(per_slice_timeout_s, interactive_timeout_s),
+                            )
+                            if part_summary:
+                                slice_summaries.append(f"#### {s_label}\n{part_summary}")
+                            sl_step.update(
+                                {
+                                    "status": "COMPLETED",
+                                    "duration_ms": round((time.perf_counter() - t_sl0) * 1000, 1),
+                                    "detail": f"Completed & checkpointed pages {s_start}-{s_end} ({resolved_model}).",
+                                }
+                            )
+                            steps.append(sl_step)
+                            emit_fn("step", dict(sl_step))
+                        return "\n\n".join(slice_summaries).strip()
+
+                    async def _run_bounded() -> str:
+                        return await asyncio.wait_for(
+                            _run_all_slices(), timeout=interactive_timeout_s
+                        )
 
                     with multimodal_execution_context(
                         model_name=resolved_model,
                         progress_callback=_on_pdf_progress,
                     ):
-                        llm_summary = asyncio.run(_worker_coro())
+                        try:
+                            llm_summary = asyncio.run(_run_bounded())
+                        except asyncio.TimeoutError:
+                            emit_fn(
+                                "error",
+                                {
+                                    "error": (
+                                        f"Interactive extraction exceeded {int(interactive_timeout_s)}s watchdog budget. "
+                                        "Any completed vision pages and slices remain cached in GCS — retry or use Batch Extract + Sync (Job)."
+                                    ),
+                                    "job_id": job_id,
+                                },
+                            )
+                            return
+
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    if page_slices:
+                        try:
+                            generate_bundle_indexes(bundle_dir)
+                        except Exception as idx_exc:
+                            logger.debug("Post-Map-Reduce index build notice: %s", idx_exc)
                 finally:
                     if prev_out is None:
                         os.environ.pop("OUTPUT_BUNDLE_DIR", None)
@@ -1221,6 +1701,8 @@ def create_unified_app(
                 )
 
             # STEP: Rebuild Manifest & Publish to GCS (when sync_to_spanner or GCS enabled)
+            if cancel_event and cancel_event.is_set():
+                return
             t_m0 = time.perf_counter()
             cfg = get_extracter_config()
             gcs_step = {
@@ -1394,9 +1876,11 @@ def create_unified_app(
         job_id = f"ijob-{uuid.uuid4().hex[:10]}"
         started_at = datetime.now(timezone.utc).isoformat()
         job_lock = threading.Lock()
+        cancel_event = threading.Event()
         job_rec: dict[str, Any] = {
             "_interactive_v2": True,
             "_lock": job_lock,
+            "_cancel_event": cancel_event,
             "job_id": job_id,
             "status": "RUNNING",
             "model": resolved_model,
@@ -1426,6 +1910,8 @@ def create_unified_app(
 
         def _record_event(ev_type: str, data: dict[str, Any]) -> None:
             with job_lock:
+                if job_rec["status"] in ("CANCELLED", "COMPLETED", "ERROR", "BLOCKED"):
+                    return
                 seq = len(job_rec["events"])
                 job_rec["events"].append(
                     {"seq": seq, "event": ev_type, "data": data, "ts": time.time()}
@@ -1454,6 +1940,7 @@ def create_unified_app(
                 "resolved_model": resolved_model,
                 "effective_prompt": effective_prompt,
                 "emit_fn": _record_event,
+                "cancel_event": cancel_event,
             },
             daemon=True,
             name=f"okf-interactive-{job_id}",
@@ -1468,6 +1955,39 @@ def create_unified_app(
             "prompt": effective_prompt,
             "started_at": started_at,
         }
+
+    @app.post("/api/extractor/interactive/{job_id}/cancel", response_class=JSONResponse)
+    async def cancel_interactive_extraction_endpoint(job_id: str) -> JSONResponse:
+        """Cancel a running or stalled interactive extraction job and release UI lockout."""
+        with state._extract_jobs_lock:
+            rec = state.extract_jobs.get(job_id)
+        if not rec or not rec.get("_interactive_v2"):
+            raise HTTPException(status_code=404, detail=f"Interactive extraction job '{job_id}' not found.")
+
+        cancel_ev = rec.get("_cancel_event")
+        if cancel_ev is not None:
+            cancel_ev.set()
+
+        with rec["_lock"]:
+            if rec["status"] == "RUNNING":
+                rec["status"] = "CANCELLED"
+                rec["error"] = "Cancelled by user."
+                rec["finished_at"] = datetime.now(timezone.utc).isoformat()
+                seq = len(rec["events"])
+                rec["events"].append(
+                    {
+                        "seq": seq,
+                        "event": "error",
+                        "data": {"error": "Cancelled by user.", "job_id": job_id, "cancelled": True},
+                        "ts": time.time(),
+                    }
+                )
+            status_out = rec["status"]
+
+        return JSONResponse(
+            content={"job_id": job_id, "status": status_out},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/extractor/interactive/active", response_class=JSONResponse)
     async def get_active_interactive_extraction_endpoint() -> JSONResponse:
@@ -2249,18 +2769,28 @@ def create_unified_app(
             await _get_or_create_query_session(session_id, force_new=False)
             content = types.Content(role="user", parts=[types.Part.from_text(text=prompt_ctx)])
             parts_out: list[str] = []
+            saw_partial_q = False
             async for event in runner.run_async(
                 user_id="workbench_user",
                 session_id=session_id,
                 new_message=content,
+                run_config=RunConfig(streaming_mode=StreamingMode.SSE),
             ):
+                is_partial = bool(getattr(event, "partial", False))
                 if event.content and event.content.parts:
                     for part in event.content.parts:
-                        if getattr(part, "text", None):
-                            parts_out.append(part.text)
-                            _emit("token", {"text": part.text})
+                        if getattr(part, "text", None) and not getattr(part, "thought", False):
+                            if is_partial:
+                                saw_partial_q = True
+                                parts_out.append(part.text)
+                                _emit("token", {"text": part.text})
+                            elif not saw_partial_q:
+                                parts_out.append(part.text)
+                                _emit("token", {"text": part.text})
+                if not is_partial:
+                    saw_partial_q = False
 
-            answer_md = "\n".join(parts_out).strip() or "No response text generated."
+            answer_md = "".join(parts_out).strip() or "No response text generated."
             t_end = time.perf_counter()
             synth_step = {
                 "step_index": len(job["steps"]),
@@ -2459,6 +2989,378 @@ def create_unified_app(
         if not job:
             raise HTTPException(status_code=404, detail=f"Query job '{job_id}' not found.")
         return job
+
+    # ==========================================================================
+    # Live Digital Twin APIs (SPEC-20261202-LIVE-DIGITAL-TWIN-V1)
+    # ==========================================================================
+
+    @app.get("/api/twin/trains", response_class=JSONResponse)
+    async def api_twin_trains(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        twin = state.get_twin_engine()
+        try:
+            trains = await asyncio.to_thread(twin.list_trains, refresh=refresh)
+        except Exception as exc:
+            logger.warning("api_twin_trains degraded: %s", exc)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
+                    "detail": "Cloud Spanner unavailable while discovering Digital Twin trains.",
+                },
+            )
+        return {
+            "trains": [t.model_dump(mode="json") for t in trains],
+            "default_train_id": trains[0].train_id if trains else "",
+            "scenarios": list(ALLOWED_FAULT_SCENARIOS),
+            "storage_status": twin.store.storage_status,
+            "default_model": get_default_twin_model(),
+            "default_thinking_level": get_twin_thinking_level(),
+            "fallback_model": TWIN_FALLBACK_MODEL,
+            "fallback_thinking_level": TWIN_FALLBACK_THINKING_LEVEL,
+        }
+
+    @app.get("/api/twin/assets/search", response_class=JSONResponse)
+    async def api_twin_assets_search(
+        q: str = Query(default="", max_length=128),
+        limit: int = Query(default=20, ge=1, le=50),
+    ) -> Any:
+        twin = state.get_twin_engine()
+        try:
+            results = await asyncio.to_thread(twin.search_assets, q, limit=limit)
+        except Exception as exc:
+            logger.warning("api_twin_assets_search degraded: %s", exc)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
+                    "detail": "Cloud Spanner unavailable while searching Digital Twin assets.",
+                },
+            )
+        return {"query": q, "count": len(results), "assets": results}
+
+    @app.get("/api/twin/topology", response_class=JSONResponse)
+    async def api_twin_topology(
+        train_id: str = Query(..., min_length=1, max_length=128),
+        refresh: bool = Query(default=False),
+    ) -> Any:
+        twin = state.get_twin_engine()
+        try:
+            topo = await asyncio.to_thread(twin.get_topology, train_id.strip(), refresh=refresh)
+            return topo.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.warning("api_twin_topology degraded for train=%s: %s", train_id, exc)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
+                    "detail": f"Cloud Spanner unavailable while compiling topology for '{train_id}'.",
+                },
+            )
+
+    @app.put("/api/twin/rules", response_class=JSONResponse)
+    async def api_twin_update_rule(req: TwinRuleUpdateRequest, request: Request) -> dict[str, Any]:
+        twin = state.get_twin_engine()
+        principal = getattr(request.state, "principal", None)
+        operator = principal.email if principal else "local-dev"
+        try:
+            updated = await asyncio.to_thread(twin.update_sensor_rule, req, operator_email=operator)
+            return updated.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/twin/history", response_class=JSONResponse)
+    async def api_twin_history(
+        train_id: str = Query(..., min_length=1, max_length=128),
+        sensor_id: str = Query(..., min_length=1, max_length=128),
+        window: str = Query(default="15m", pattern="^(60s|15m|1h|24h)$"),
+        data_source: DataSourceMode = Query(default=DataSourceMode.SIMULATED),
+    ) -> dict[str, Any]:
+        twin = state.get_twin_engine()
+        try:
+            return await asyncio.to_thread(
+                twin.get_sensor_history,
+                train_id=train_id.strip(),
+                sensor_id=sensor_id.strip(),
+                window=window,
+                data_source=data_source,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/twin/stream")
+    async def api_twin_stream(
+        request: Request,
+        train_id: str = Query(..., min_length=1, max_length=128),
+        interval_ms: int = Query(default=1000, ge=500, le=5000),
+        max_ticks: int = Query(default=0, ge=0, le=3600),
+    ) -> StreamingResponse:
+        twin = state.get_twin_engine()
+        principal = getattr(request.state, "principal", None)
+        operator = principal.email if principal else "local-dev"
+        try:
+            tr, queue = await twin.subscribe_stream(train_id.strip(), interval_ms=interval_ms)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Cloud Spanner unavailable while initializing Digital Twin stream.",
+            ) from exc
+
+        # FIFO evict-oldest cap (<= 5 concurrent streams per user): preserves SAIF DMS bound
+        # without locking users out with 429 when proxies delay closing refreshed SSE tabs.
+        twin.register_sse_stream(operator, queue, max_streams_per_user=5)
+        max_duration = float(os.getenv("TWIN_SSE_MAX_DURATION_SECONDS", "300"))
+
+        async def _twin_sse_gen() -> AsyncIterator[str]:
+            started = time.monotonic()
+            sent = 0
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    if (time.monotonic() - started) >= max_duration:
+                        yield f"event: reconnect\ndata: {json.dumps({'reason': 'max_stream_duration_reached', 'train_id': tr.train_id})}\n\n"
+                        break
+                    try:
+                        msg = await asyncio.wait_for(queue.get(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    if msg.get("event") == "__evict__":
+                        break
+                    yield f"event: {msg['event']}\ndata: {json.dumps(msg['data'], ensure_ascii=False)}\n\n"
+                    sent += 1
+                    if max_ticks > 0 and sent >= max_ticks:
+                        break
+            finally:
+                twin.unsubscribe_stream(tr, queue)
+                twin.unregister_sse_stream(operator, queue)
+
+        return StreamingResponse(
+            _twin_sse_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
+
+    @app.post("/api/twin/scenario", response_class=JSONResponse)
+    async def api_twin_scenario(req: FaultScenarioRequest, request: Request) -> dict[str, Any]:
+        twin = state.get_twin_engine()
+        idem_key = request.headers.get(IDEMPOTENCY_HEADER)
+        cached = twin.check_idempotency(idem_key)
+        if cached is not None:
+            return cached
+        principal = getattr(request.state, "principal", None)
+        operator = principal.email if principal else "local-dev"
+        try:
+            res = await asyncio.to_thread(
+                twin.set_fault_scenario,
+                train_id=req.train_id,
+                scenario=req.scenario,
+                intensity=req.intensity,
+                operator_email=operator,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        twin.store_idempotency(idem_key, res)
+        return res
+
+    @app.post("/api/twin/what-if/isolate", response_class=JSONResponse)
+    async def api_twin_what_if_isolate(req: WhatIfIsolationRequest, request: Request) -> dict[str, Any]:
+        twin = state.get_twin_engine()
+        idem_key = request.headers.get(IDEMPOTENCY_HEADER)
+        cached = twin.check_idempotency(idem_key)
+        if cached is not None:
+            return cached
+        principal = getattr(request.state, "principal", None)
+        operator = principal.email if principal else "local-dev"
+        try:
+            res = await asyncio.to_thread(
+                twin.toggle_what_if_isolation,
+                train_id=req.train_id,
+                asset_tag=req.asset_tag,
+                isolated=req.isolated,
+                operator_email=operator,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        twin.store_idempotency(idem_key, res)
+        return res
+
+    @app.post("/api/twin/telemetry", status_code=202, response_class=JSONResponse)
+    async def api_twin_ingest_telemetry(request: Request) -> dict[str, Any]:
+        twin = state.get_twin_engine()
+        principal = getattr(request.state, "principal", None)
+        caller = principal.email if principal else "local-dev"
+        if not twin.check_ingest_rate_limit(caller, max_per_minute=60):
+            raise HTTPException(status_code=429, detail="Telemetry ingest rate limit (60 req/min) exceeded.")
+        idem_key = request.headers.get(IDEMPOTENCY_HEADER)
+        cached = twin.check_idempotency(idem_key)
+        if cached is not None:
+            return cached
+        try:
+            raw_body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
+        try:
+            res = await asyncio.to_thread(twin.ingest_live_telemetry, raw_body, ingested_by=caller)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid telemetry payload: {exc}") from exc
+        twin.store_idempotency(idem_key, res)
+        return res
+
+    @app.post("/api/twin/alarms/{alarm_id}/ack", response_class=JSONResponse)
+    async def api_twin_ack_alarm(alarm_id: str, req: AlarmAckRequest, request: Request) -> dict[str, Any]:
+        twin = state.get_twin_engine()
+        idem_key = request.headers.get(IDEMPOTENCY_HEADER)
+        cached = twin.check_idempotency(idem_key)
+        if cached is not None:
+            return cached
+        principal = getattr(request.state, "principal", None)
+        operator = principal.email if principal else "local-dev"
+        try:
+            res = await asyncio.to_thread(
+                twin.acknowledge_alarm,
+                train_id=req.train_id,
+                alarm_id=alarm_id,
+                data_source=req.data_source,
+                acknowledged_by=operator,
+                ack_note=req.ack_note,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        twin.store_idempotency(idem_key, res)
+        return res
+
+    @app.post("/api/twin/diagnose/stream")
+    async def api_twin_diagnose_stream(req: TwinDiagnoseRequest, request: Request) -> StreamingResponse:
+        twin = state.get_twin_engine()
+        principal = getattr(request.state, "principal", None)
+        operator = principal.email if principal else "local-dev"
+        allowed_cd, wait_sec = twin.check_diagnose_cooldown(operator)
+        if not allowed_cd:
+            raise HTTPException(
+                status_code=429,
+                detail=f"AI diagnosis cooldown active (SAIF DMS protection). Retry in {wait_sec}s.",
+            )
+        try:
+            resolved_model = validate_gemini_model(req.model, default=get_default_twin_model())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            prompt_text = await asyncio.to_thread(
+                twin.build_twin_diagnosis_prompt,
+                train_id=req.train_id,
+                asset_tag=req.asset_tag,
+                alarm_id=req.alarm_id,
+                question=req.question,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        thinking_primary = get_twin_thinking_level()
+
+        async def _diagnose_sse() -> AsyncIterator[str]:
+            yield f"event: start\ndata: {json.dumps({'train_id': req.train_id, 'asset_tag': req.asset_tag, 'model': resolved_model, 'thinking_level': thinking_primary, 'advisory_mode': 'READ_ONLY_ADVISORY'})}\n\n"
+
+            # Pre-flight Model Armor / prompt security check
+            try:
+                check_query_prompt_security(prompt_text)
+            except QuerySecurityGuardrailError as exc:
+                yield f"event: error\ndata: {json.dumps({'detail': str(exc), 'blocked_by_guardrail': True})}\n\n"
+                return
+
+            async def _run_adk_diagnose(run_model: str, run_thinking: str) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+                sess_id = f"twin-diag-{uuid.uuid4().hex[:10]}"
+                await state.session_service.create_session(
+                    app_name="okf_twin_diagnose",
+                    user_id=operator,
+                    session_id=sess_id,
+                )
+
+                def _noop_wrap(fn: Any) -> Any:
+                    return fn
+
+                agent = _create_instrumented_query_agent(
+                    model_name=run_model,
+                    wrap_tool=_noop_wrap,
+                    thinking_level=run_thinking,
+                )
+                runner = Runner(
+                    agent=agent,
+                    app_name="okf_twin_diagnose",
+                    session_service=state.session_service,
+                )
+                content = types.Content(role="user", parts=[types.Part.from_text(text=prompt_text)])
+                saw_partial = False
+                async for ev in runner.run_async(
+                    user_id=operator,
+                    session_id=sess_id,
+                    new_message=content,
+                    run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+                ):
+                    is_partial = bool(getattr(ev, "partial", False))
+                    if ev.content and ev.content.parts:
+                        for part in ev.content.parts:
+                            if getattr(part, "text", None) and not getattr(part, "thought", False):
+                                if is_partial:
+                                    saw_partial = True
+                                    yield ("token", {"text": part.text})
+                                elif not saw_partial:
+                                    yield ("token", {"text": part.text})
+                    if not is_partial:
+                        saw_partial = False
+
+            used_model = resolved_model
+            used_thinking = thinking_primary
+            emitted_tokens: list[str] = []
+            try:
+                async for ev_name, ev_data in _run_adk_diagnose(resolved_model, thinking_primary):
+                    if ev_name == "token":
+                        emitted_tokens.append(ev_data["text"])
+                    yield f"event: {ev_name}\ndata: {json.dumps(ev_data, ensure_ascii=False)}\n\n"
+            except Exception as primary_exc:
+                # Automatic failover to Gemini 4 Hydrogen (LOW thinking) per user requirement
+                logger.warning(
+                    "Twin AI diagnosis primary (%s/%s) failed (%s); failing over to %s/%s.",
+                    resolved_model,
+                    thinking_primary,
+                    primary_exc,
+                    TWIN_FALLBACK_MODEL,
+                    TWIN_FALLBACK_THINKING_LEVEL,
+                )
+                used_model = TWIN_FALLBACK_MODEL
+                used_thinking = TWIN_FALLBACK_THINKING_LEVEL
+                yield f"event: fallback\ndata: {json.dumps({'from_model': resolved_model, 'to_model': used_model, 'thinking_level': used_thinking, 'reason': str(primary_exc)[:180]})}\n\n"
+                try:
+                    async for ev_name, ev_data in _run_adk_diagnose(used_model, used_thinking):
+                        if ev_name == "token":
+                            emitted_tokens.append(ev_data["text"])
+                        yield f"event: {ev_name}\ndata: {json.dumps(ev_data, ensure_ascii=False)}\n\n"
+                except Exception as fallback_exc:
+                    yield f"event: error\ndata: {json.dumps({'status': 'UPSTREAM_UNAVAILABLE_DEGRADED', 'detail': f'AI Diagnosis unavailable after Hydrogen (LOW) failover: {fallback_exc}'})}\n\n"
+                    return
+
+            yield f"event: done\ndata: {json.dumps({'model': used_model, 'thinking_level': used_thinking, 'advisory_mode': 'READ_ONLY_ADVISORY', 'chars': len(''.join(emitted_tokens))})}\n\n"
+
+        return StreamingResponse(
+            _diagnose_sse(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
 
     return app
 

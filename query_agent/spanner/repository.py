@@ -101,6 +101,18 @@ class SpannerGraphRepository:
             or "native_ml_predict"
         )
         self.embedding_model_name = "OkfTextEmbeddingModel"
+        self.twin_anomaly_model_name = "OkfTwinAnomalyModel"
+        self.twin_anomaly_model_id = (
+            os.getenv("SPANNER_TWIN_ANOMALY_MODEL", "gemini-4-hydrogen").strip()
+            or "gemini-4-hydrogen"
+        )
+        self.twin_anomaly_location = (
+            os.getenv(
+                "SPANNER_ANOMALY_LOCATION",
+                os.getenv("GEMINI_LOCATION", "global"),
+            ).strip()
+            or "global"
+        )
         self.last_vector_search_mode = "INIT"
         self.last_embedding_mode = "INIT"
         self.use_in_memory = use_in_memory
@@ -119,6 +131,12 @@ class SpannerGraphRepository:
         self._mem_controls: dict[str, InstrumentControlEdge] = {}
         self._mem_wiki_links: dict[str, ConceptWikiLinkEdge] = {}
         self._mem_lineage_edges: dict[str, FactLineageEdge] = {}
+
+        # In-memory mirrors for Live Digital Twin additive Spanner tables
+        self._mem_twin_rules: dict[tuple[str, str], dict[str, Any]] = {}
+        self._mem_twin_control: dict[str, dict[str, Any]] = {}
+        self._mem_twin_samples: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        self._mem_twin_alarms: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     def _get_database(self) -> Any:
         if self.use_in_memory:
@@ -3325,11 +3343,70 @@ class SpannerGraphRepository:
             }
             for cat in full.get("knowledge_categories", [])
         ]
+        # Dynamically compute portable starter node from live Spanner data (zero hardcoded tags)
+        recommended_focus: dict[str, Any] | None = None
+        eq_candidates: list[dict[str, Any]] = []
+        for u in full.get("units", []):
+            u_label = str(u.get("unit") or "")
+            for cls in u.get("classes", []):
+                cls_name = str(cls.get("class_name") or "")
+                for item in cls.get("items", []):
+                    tag = str(item.get("canonical_tag") or item.get("concept_id") or "").strip()
+                    if not tag:
+                        continue
+                    eq_candidates.append(
+                        {
+                            "canonical_tag": tag,
+                            "concept_id": str(item.get("concept_id") or ""),
+                            "name": str(item.get("name") or tag),
+                            "node_type": str(item.get("entity_type") or "EQUIPMENT").upper(),
+                            "unit": str(item.get("unit") or u_label),
+                            "class_name": str(item.get("equipment_group") or cls_name),
+                            "has_conflict": bool(item.get("has_conflict") or int(item.get("conflict_count") or 0) > 0),
+                            "conflict_count": int(item.get("conflict_count") or 0),
+                            "parameter_count": int(item.get("parameter_count") or 0),
+                        }
+                    )
+        if eq_candidates:
+            eq_candidates.sort(
+                key=lambda x: (
+                    0 if x["has_conflict"] else 1,
+                    -x["parameter_count"],
+                    -x["conflict_count"],
+                    x["canonical_tag"],
+                )
+            )
+            recommended_focus = eq_candidates[0]
+        else:
+            for cat in full.get("knowledge_categories", []):
+                cat_items = cat.get("items") or []
+                if cat_items:
+                    first = cat_items[0]
+                    tag = str(first.get("canonical_tag") or first.get("concept_id") or "").strip()
+                    if tag:
+                        cat_name = str(cat.get("category") or "concept").lower()
+                        recommended_focus = {
+                            "canonical_tag": tag,
+                            "concept_id": str(first.get("concept_id") or tag),
+                            "name": str(first.get("name") or tag),
+                            "node_type": "INSTRUMENT" if "instrument" in cat_name else "CONCEPT",
+                            "unit": str(first.get("unit") or ""),
+                            "class_name": cat_name,
+                            "has_conflict": bool(first.get("has_conflict") or int(first.get("conflict_count") or 0) > 0),
+                            "conflict_count": int(first.get("conflict_count") or 0),
+                            "parameter_count": int(first.get("parameter_count") or 0),
+                        }
+                        break
+
+        total_concepts_only = sum(int(cat.get("count") or 0) for cat in compact_cats)
+
         return {
             "total_concepts": full["total_concepts"],
             "total_equipment": full["total_equipment"],
+            "total_knowledge_concepts": total_concepts_only,
             "total_conflicts": full["total_conflicts"],
             "summary_counts": full["summary_counts"],
+            "recommended_focus": recommended_focus,
             "units": compact_units,
             "knowledge_categories": compact_cats,
         }
@@ -3363,18 +3440,35 @@ class SpannerGraphRepository:
                 for cls in u.get("classes", []):
                     if clean_class and cls["class_name"].lower() != clean_class:
                         continue
-                    flat_items.extend(cls.get("items", []))
+                    for item in cls.get("items", []):
+                        enriched = dict(item)
+                        if not enriched.get("unit"):
+                            enriched["unit"] = u["unit"]
+                        if not enriched.get("equipment_group"):
+                            enriched["equipment_group"] = cls["class_name"]
+                        if not enriched.get("entity_type"):
+                            enriched["entity_type"] = "EQUIPMENT"
+                        flat_items.append(enriched)
 
         if clean_cat != "equipment":
             for cat_obj in full.get("knowledge_categories", []):
-                if clean_cat and cat_obj["category"].lower() != clean_cat:
+                if clean_cat and clean_cat != "concepts" and cat_obj["category"].lower() != clean_cat:
                     continue
                 for item in cat_obj.get("items", []):
                     if clean_unit and str(item.get("unit") or "").lower() != clean_unit:
                         continue
                     if clean_class:
                         continue
-                    flat_items.append(item)
+                    enriched = dict(item)
+                    if not enriched.get("category"):
+                        enriched["category"] = cat_obj["category"]
+                    if not enriched.get("entity_type"):
+                        enriched["entity_type"] = (
+                            "INSTRUMENT"
+                            if "instrument" in str(cat_obj["category"]).lower()
+                            else "CONCEPT"
+                        )
+                    flat_items.append(enriched)
 
         if conflicts_only:
             flat_items = [i for i in flat_items if i.get("has_conflict") or int(i.get("conflict_count") or 0) > 0]
@@ -3748,6 +3842,946 @@ class SpannerGraphRepository:
                 "lineage_traces": lineage_traces[:20],
                 "catalog_dossier": catalog_dossier,
             },
+        }
+
+    # =========================================================================
+    # Live Digital Twin Additive DDL, Rules, Control State, TTL Telemetry,
+    # Alarms & Native Spanner ML.PREDICT (SPEC-20261202-LIVE-DIGITAL-TWIN-V1)
+    # =========================================================================
+
+    def build_twin_anomaly_model_ddl(self, model_id: str | None = None) -> str:
+        """Build idempotent Spanner GoogleSQL DDL registering Vertex AI Gemini as a remote anomaly model."""
+        chosen_model = (model_id or self.twin_anomaly_model_id or "gemini-4-hydrogen").strip()
+        endpoint = (
+            f"//aiplatform.googleapis.com/projects/{self.project_id}"
+            f"/locations/{self.twin_anomaly_location}/publishers/google/models/{chosen_model}"
+        )
+        return (
+            f"CREATE OR REPLACE MODEL {self.twin_anomaly_model_name}\n"
+            "INPUT(\n"
+            "  prompt STRING(MAX)\n"
+            ")\n"
+            "OUTPUT(\n"
+            "  content STRING(MAX)\n"
+            ")\n"
+            "REMOTE OPTIONS (\n"
+            f"  endpoint = '{endpoint}',\n"
+            "  default_batch_size = 1\n"
+            ")"
+        )
+
+    @staticmethod
+    def build_twin_schema_ddls() -> list[str]:
+        """Return idempotent additive DDLs for the 4 Digital Twin tables + active alarm index."""
+        return [
+            (
+                "CREATE TABLE IF NOT EXISTS TwinSensorRules ("
+                "  train_id STRING(128) NOT NULL,"
+                "  sensor_id STRING(128) NOT NULL,"
+                "  asset_tag STRING(128) NOT NULL,"
+                "  tag STRING(128) NOT NULL,"
+                "  label STRING(256) NOT NULL,"
+                "  unit STRING(32) NOT NULL,"
+                "  nominal FLOAT64 NOT NULL,"
+                "  lo_lo FLOAT64,"
+                "  lo FLOAT64,"
+                "  hi FLOAT64,"
+                "  hi_hi FLOAT64,"
+                "  relief_setpoint FLOAT64,"
+                "  discrete_expected_state STRING(32),"
+                "  limit_source STRING(32) NOT NULL,"
+                "  source_citation STRING(512),"
+                "  updated_by STRING(256),"
+                "  updated_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true)"
+                ") PRIMARY KEY (train_id, sensor_id)"
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS TwinControlState ("
+                "  train_id STRING(128) NOT NULL,"
+                "  scenario STRING(64) NOT NULL,"
+                "  intensity FLOAT64 NOT NULL,"
+                "  isolated_tags_json STRING(MAX) NOT NULL,"
+                "  updated_by STRING(256),"
+                "  updated_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true)"
+                ") PRIMARY KEY (train_id)"
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS TwinTelemetrySamples ("
+                "  train_id STRING(128) NOT NULL,"
+                "  data_source STRING(32) NOT NULL,"
+                "  sensor_id STRING(128) NOT NULL,"
+                "  recorded_at TIMESTAMP NOT NULL,"
+                "  asset_tag STRING(128) NOT NULL,"
+                "  value FLOAT64 NOT NULL,"
+                "  unit STRING(32) NOT NULL,"
+                "  lo_lo FLOAT64,"
+                "  lo FLOAT64,"
+                "  hi FLOAT64,"
+                "  hi_hi FLOAT64,"
+                "  tier1_breach STRING(32) AS ("
+                "    CASE"
+                "      WHEN (hi_hi IS NOT NULL AND value >= hi_hi) OR (lo_lo IS NOT NULL AND value <= lo_lo) THEN 'CRITICAL'"
+                "      WHEN (hi IS NOT NULL AND value >= hi) OR (lo IS NOT NULL AND value <= lo) THEN 'WARNING'"
+                "      ELSE 'OK'"
+                "    END"
+                "  ) STORED,"
+                "  ewma FLOAT64 NOT NULL,"
+                "  z_score FLOAT64 NOT NULL,"
+                "  severity STRING(32) NOT NULL,"
+                "  source_system STRING(128) NOT NULL,"
+                "  ingested_by STRING(256),"
+                "  expires_at TIMESTAMP NOT NULL"
+                ") PRIMARY KEY (train_id, data_source, sensor_id, recorded_at DESC),"
+                "  ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))"
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS TwinAlarmEvents ("
+                "  train_id STRING(128) NOT NULL,"
+                "  data_source STRING(32) NOT NULL,"
+                "  alarm_id STRING(128) NOT NULL,"
+                "  asset_tag STRING(128) NOT NULL,"
+                "  sensor_id STRING(128) NOT NULL,"
+                "  tier STRING(32) NOT NULL,"
+                "  severity STRING(32) NOT NULL,"
+                "  rule_name STRING(256) NOT NULL,"
+                "  message STRING(MAX) NOT NULL,"
+                "  current_value FLOAT64 NOT NULL,"
+                "  threshold_value FLOAT64,"
+                "  unit STRING(32) NOT NULL,"
+                "  z_score FLOAT64,"
+                "  source_citation STRING(512),"
+                "  source_system STRING(128) NOT NULL,"
+                "  detected_at TIMESTAMP NOT NULL,"
+                "  acknowledged BOOL NOT NULL,"
+                "  acknowledged_by STRING(256),"
+                "  acknowledged_at TIMESTAMP,"
+                "  ack_note STRING(1024),"
+                "  expires_at TIMESTAMP NOT NULL"
+                ") PRIMARY KEY (train_id, data_source, alarm_id),"
+                "  ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))"
+            ),
+            (
+                "CREATE INDEX IF NOT EXISTS idx_twin_alarms_active "
+                "ON TwinAlarmEvents(train_id, data_source, acknowledged, detected_at DESC)"
+            ),
+        ]
+
+    def ensure_twin_schema(
+        self,
+        *,
+        model_id: str | None = None,
+        include_remote_model: bool = True,
+        timeout_seconds: int = 300,
+    ) -> dict[str, Any]:
+        """Idempotently apply additive Digital Twin Spanner tables, TTL policies, and remote ML model."""
+        ddls = list(self.build_twin_schema_ddls())
+        if include_remote_model:
+            ddls.append(self.build_twin_anomaly_model_ddl(model_id=model_id))
+        if self.use_in_memory:
+            return {"status": "DRY_RUN_IN_MEMORY", "ddl_count": len(ddls), "ddls": ddls}
+
+        db = self._get_database()
+        table_ddls = self.build_twin_schema_ddls()
+        op = db.update_ddl(table_ddls)
+        op.result(timeout=timeout_seconds)
+        remote_model_status = "SKIPPED"
+        if include_remote_model:
+            try:
+                op_m = db.update_ddl([self.build_twin_anomaly_model_ddl(model_id=model_id)])
+                op_m.result(timeout=timeout_seconds)
+                remote_model_status = "APPLIED"
+            except Exception as exc:
+                logger.warning("Spanner OkfTwinAnomalyModel remote DDL warning: %s", exc)
+                remote_model_status = f"DEGRADED: {exc}"
+        return {
+            "status": "APPLIED",
+            "ddl_count": len(table_ddls),
+            "remote_model_status": remote_model_status,
+        }
+
+    def get_twin_physical_graph_snapshot(self) -> dict[str, list[dict[str, Any]]]:
+        """Return physical entities, process/instrument edges, assertions, and source docs for dynamic Twin grounding."""
+        if self.use_in_memory:
+            entities = [e.model_dump() for e in self._mem_entities.values()]
+            connections = [c.model_dump() for c in self._mem_connections.values()]
+            controls = [c.model_dump() for c in self._mem_controls.values()]
+            assertions = [a.model_dump() for a in self._mem_assertions.values()]
+            concepts = [
+                {
+                    "concept_id": c.concept_id,
+                    "category": c.category,
+                    "name": c.name,
+                    "unit": c.unit,
+                    "has_conflict": c.has_conflict,
+                    "conflict_count": c.conflict_count,
+                }
+                for c in self._mem_concepts.values()
+            ]
+            sources = {s.source_id: s.model_dump() for s in self._mem_source_docs.values()}
+            return {
+                "entities": entities,
+                "process_edges": connections,
+                "instrument_edges": controls,
+                "facts": assertions,
+                "concepts": concepts,
+                "sources": list(sources.values()),
+            }
+
+        db = self._get_database()
+        entities_out: list[dict[str, Any]] = []
+        connections_out: list[dict[str, Any]] = []
+        controls_out: list[dict[str, Any]] = []
+        facts_out: list[dict[str, Any]] = []
+        concepts_out: list[dict[str, Any]] = []
+        sources_out: list[dict[str, Any]] = []
+
+        with db.snapshot(multi_use=True) as snap:
+            for r in snap.execute_sql(
+                "SELECT entity_id, entity_type, canonical_tag, name, equipment_class, unit, concept_id "
+                "FROM EngineeringEntities"
+            ):
+                entities_out.append(
+                    {
+                        "entity_id": str(r[0]),
+                        "entity_type": str(r[1] or ""),
+                        "canonical_tag": str(r[2] or ""),
+                        "name": str(r[3] or ""),
+                        "equipment_class": str(r[4] or ""),
+                        "unit": str(r[5] or ""),
+                        "concept_id": str(r[6] or ""),
+                    }
+                )
+            for r in snap.execute_sql(
+                "SELECT edge_id, from_entity_id, to_entity_id, stream_or_line_id, fluid_service, "
+                "temperature, pressure, flow_rate, source_concept_id, source_id FROM ProcessConnections"
+            ):
+                connections_out.append(
+                    {
+                        "edge_id": str(r[0]),
+                        "from_entity_id": str(r[1]),
+                        "to_entity_id": str(r[2]),
+                        "stream_or_line_id": str(r[3] or ""),
+                        "fluid_service": str(r[4] or ""),
+                        "temperature": str(r[5] or ""),
+                        "pressure": str(r[6] or ""),
+                        "flow_rate": str(r[7] or ""),
+                        "source_concept_id": str(r[8] or ""),
+                        "source_id": str(r[9] or ""),
+                    }
+                )
+            for r in snap.execute_sql(
+                "SELECT edge_id, instrument_entity_id, target_entity_id, loop_id, instrument_type, "
+                "setpoint_or_range, interlock_or_alarm, source_concept_id, source_id FROM InstrumentControlEdges"
+            ):
+                controls_out.append(
+                    {
+                        "edge_id": str(r[0]),
+                        "instrument_entity_id": str(r[1]),
+                        "target_entity_id": str(r[2]),
+                        "loop_id": str(r[3] or ""),
+                        "instrument_type": str(r[4] or ""),
+                        "setpoint_or_range": str(r[5] or ""),
+                        "interlock_or_alarm": str(r[6] or ""),
+                        "source_concept_id": str(r[7] or ""),
+                        "source_id": str(r[8] or ""),
+                    }
+                )
+            for r in snap.execute_sql(
+                "SELECT fact_id, concept_id, entity_id, section_heading, parameter_name, "
+                "parameter_value, parameter_unit, has_conflict, conflict_note FROM FactAssertions"
+            ):
+                facts_out.append(
+                    {
+                        "fact_id": str(r[0]),
+                        "concept_id": str(r[1] or ""),
+                        "entity_id": str(r[2] or ""),
+                        "section_heading": str(r[3] or ""),
+                        "parameter_name": str(r[4] or ""),
+                        "parameter_value": str(r[5] or ""),
+                        "parameter_unit": str(r[6] or ""),
+                        "has_conflict": bool(r[7]),
+                        "conflict_note": str(r[8] or ""),
+                    }
+                )
+            for r in snap.execute_sql(
+                "SELECT concept_id, category, name, unit, has_conflict, conflict_count FROM OkfConcepts"
+            ):
+                concepts_out.append(
+                    {
+                        "concept_id": str(r[0]),
+                        "category": str(r[1] or ""),
+                        "name": str(r[2] or ""),
+                        "unit": str(r[3] or ""),
+                        "has_conflict": bool(r[4]),
+                        "conflict_count": int(r[5] or 0),
+                    }
+                )
+            for r in snap.execute_sql(
+                "SELECT source_id, filename, subfolder, doc_code, revision, gcs_uri FROM RawSourceDocuments"
+            ):
+                sources_out.append(
+                    {
+                        "source_id": str(r[0]),
+                        "filename": str(r[1] or ""),
+                        "subfolder": str(r[2] or ""),
+                        "doc_code": str(r[3] or ""),
+                        "revision": str(r[4] or ""),
+                        "gcs_uri": str(r[5] or ""),
+                    }
+                )
+
+        return {
+            "entities": entities_out,
+            "process_edges": connections_out,
+            "instrument_edges": controls_out,
+            "facts": facts_out,
+            "concepts": concepts_out,
+            "sources": sources_out,
+        }
+
+    def upsert_twin_sensor_rules(self, train_id: str, rules: list[dict[str, Any]]) -> int:
+        """Persist dynamic Tier 1 sensor thresholds into Spanner TwinSensorRules (zero fixed limits)."""
+        if not rules:
+            return 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if self.use_in_memory:
+            for rule in rules:
+                sid = str(rule["sensor_id"])
+                stored = dict(rule)
+                stored["train_id"] = train_id
+                stored["updated_at"] = now_iso
+                self._mem_twin_rules[(train_id, sid)] = stored
+            return len(rules)
+
+        from google.cloud import spanner
+
+        cols = [
+            "train_id",
+            "sensor_id",
+            "asset_tag",
+            "tag",
+            "label",
+            "unit",
+            "nominal",
+            "lo_lo",
+            "lo",
+            "hi",
+            "hi_hi",
+            "relief_setpoint",
+            "discrete_expected_state",
+            "limit_source",
+            "source_citation",
+            "updated_by",
+            "updated_at",
+        ]
+        vals = [
+            (
+                train_id,
+                str(r["sensor_id"]),
+                str(r["asset_tag"]),
+                str(r.get("tag") or r["sensor_id"]),
+                str(r.get("label") or r["sensor_id"]),
+                str(r.get("unit") or ""),
+                float(r["nominal"]),
+                float(r["lo_lo"]) if r.get("lo_lo") is not None else None,
+                float(r["lo"]) if r.get("lo") is not None else None,
+                float(r["hi"]) if r.get("hi") is not None else None,
+                float(r["hi_hi"]) if r.get("hi_hi") is not None else None,
+                float(r["relief_setpoint"]) if r.get("relief_setpoint") is not None else None,
+                str(r["discrete_expected_state"]) if r.get("discrete_expected_state") else None,
+                str(r.get("limit_source") or "CLASS_DERIVED"),
+                str(r.get("source_citation") or ""),
+                str(r.get("updated_by") or "system:grounding"),
+                spanner.COMMIT_TIMESTAMP,
+            )
+            for r in rules
+        ]
+        self._batch_insert_or_update("TwinSensorRules", cols, vals)
+        return len(vals)
+
+    def list_twin_sensor_rules(self, train_id: str) -> list[dict[str, Any]]:
+        """Read dynamic Tier 1 sensor rules for a train from Spanner TwinSensorRules."""
+        if self.use_in_memory:
+            return [
+                dict(v)
+                for (tid, _sid), v in sorted(self._mem_twin_rules.items())
+                if tid == train_id
+            ]
+
+        db = self._get_database()
+        from google.cloud.spanner_v1 import param_types
+
+        out: list[dict[str, Any]] = []
+        sql = (
+            "SELECT train_id, sensor_id, asset_tag, tag, label, unit, nominal, "
+            "lo_lo, lo, hi, hi_hi, relief_setpoint, discrete_expected_state, "
+            "limit_source, source_citation, updated_by, updated_at "
+            "FROM TwinSensorRules WHERE train_id = @train_id ORDER BY sensor_id"
+        )
+        with db.snapshot() as snap:
+            for r in snap.execute_sql(
+                sql,
+                params={"train_id": train_id},
+                param_types={"train_id": param_types.STRING},
+            ):
+                out.append(
+                    {
+                        "train_id": str(r[0]),
+                        "sensor_id": str(r[1]),
+                        "asset_tag": str(r[2]),
+                        "tag": str(r[3]),
+                        "label": str(r[4]),
+                        "unit": str(r[5]),
+                        "nominal": float(r[6]),
+                        "lo_lo": float(r[7]) if r[7] is not None else None,
+                        "lo": float(r[8]) if r[8] is not None else None,
+                        "hi": float(r[9]) if r[9] is not None else None,
+                        "hi_hi": float(r[10]) if r[10] is not None else None,
+                        "relief_setpoint": float(r[11]) if r[11] is not None else None,
+                        "discrete_expected_state": str(r[12]) if r[12] else None,
+                        "limit_source": str(r[13]),
+                        "source_citation": str(r[14] or ""),
+                        "updated_by": str(r[15] or ""),
+                        "updated_at": r[16].isoformat() if hasattr(r[16], "isoformat") else str(r[16] or ""),
+                    }
+                )
+        return out
+
+    def upsert_twin_control_state(
+        self,
+        train_id: str,
+        *,
+        scenario: str,
+        intensity: float,
+        isolated_tags: list[str],
+        updated_by: str = "system",
+    ) -> dict[str, Any]:
+        """Persist multi-user shared simulation & What-If isolation state to Spanner TwinControlState."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        iso_sorted = sorted({str(t).strip() for t in isolated_tags if str(t).strip()})
+        payload = {
+            "train_id": train_id,
+            "scenario": scenario,
+            "intensity": float(intensity),
+            "isolated_tags": iso_sorted,
+            "updated_by": updated_by,
+            "updated_at": now_iso,
+        }
+        if self.use_in_memory:
+            self._mem_twin_control[train_id] = dict(payload)
+            return payload
+
+        from google.cloud import spanner
+
+        self._batch_insert_or_update(
+            "TwinControlState",
+            ["train_id", "scenario", "intensity", "isolated_tags_json", "updated_by", "updated_at"],
+            [
+                (
+                    train_id,
+                    scenario,
+                    float(intensity),
+                    json.dumps(iso_sorted),
+                    updated_by,
+                    spanner.COMMIT_TIMESTAMP,
+                )
+            ],
+        )
+        return payload
+
+    def get_twin_control_state(self, train_id: str) -> dict[str, Any] | None:
+        """Read shared multi-user control state for a train from Spanner TwinControlState."""
+        if self.use_in_memory:
+            row = self._mem_twin_control.get(train_id)
+            return dict(row) if row else None
+
+        db = self._get_database()
+        from google.cloud.spanner_v1 import param_types
+
+        sql = (
+            "SELECT train_id, scenario, intensity, isolated_tags_json, updated_by, updated_at "
+            "FROM TwinControlState WHERE train_id = @train_id LIMIT 1"
+        )
+        with db.snapshot() as snap:
+            rows = list(
+                snap.execute_sql(
+                    sql,
+                    params={"train_id": train_id},
+                    param_types={"train_id": param_types.STRING},
+                )
+            )
+        if not rows:
+            return None
+        r = rows[0]
+        try:
+            iso_tags = json.loads(str(r[3] or "[]"))
+        except Exception:
+            iso_tags = []
+        return {
+            "train_id": str(r[0]),
+            "scenario": str(r[1] or "normal"),
+            "intensity": float(r[2] if r[2] is not None else 0.7),
+            "isolated_tags": [str(t) for t in iso_tags] if isinstance(iso_tags, list) else [],
+            "updated_by": str(r[4] or ""),
+            "updated_at": r[5].isoformat() if hasattr(r[5], "isoformat") else str(r[5] or ""),
+        }
+
+    @staticmethod
+    def _compute_tier1_breach_label(
+        value: float,
+        lo_lo: float | None,
+        lo: float | None,
+        hi: float | None,
+        hi_hi: float | None,
+    ) -> str:
+        if (hi_hi is not None and value >= hi_hi) or (lo_lo is not None and value <= lo_lo):
+            return "CRITICAL"
+        if (hi is not None and value >= hi) or (lo is not None and value <= lo):
+            return "WARNING"
+        return "OK"
+
+    def write_twin_telemetry_batch(self, rows: list[dict[str, Any]]) -> int:
+        """Persist batched SIMULATED or LIVE_INGEST telemetry samples with explicit expires_at TTL."""
+        if not rows:
+            return 0
+        if self.use_in_memory:
+            for row in rows:
+                tid = str(row["train_id"])
+                ds = str(row["data_source"])
+                sid = str(row["sensor_id"])
+                rec_at = row["recorded_at"]
+                rec_iso = rec_at.isoformat() if isinstance(rec_at, datetime) else str(rec_at)
+                exp_at = row["expires_at"]
+                exp_iso = exp_at.isoformat() if isinstance(exp_at, datetime) else str(exp_at)
+                stored = dict(row)
+                stored["recorded_at"] = rec_iso
+                stored["expires_at"] = exp_iso
+                stored["tier1_breach"] = self._compute_tier1_breach_label(
+                    float(row["value"]),
+                    row.get("lo_lo"),
+                    row.get("lo"),
+                    row.get("hi"),
+                    row.get("hi_hi"),
+                )
+                self._mem_twin_samples[(tid, ds, sid, rec_iso)] = stored
+            return len(rows)
+
+        cols = [
+            "train_id",
+            "data_source",
+            "sensor_id",
+            "recorded_at",
+            "asset_tag",
+            "value",
+            "unit",
+            "lo_lo",
+            "lo",
+            "hi",
+            "hi_hi",
+            "ewma",
+            "z_score",
+            "severity",
+            "source_system",
+            "ingested_by",
+            "expires_at",
+        ]
+        vals = []
+        for r in rows:
+            rec_dt = (
+                r["recorded_at"]
+                if isinstance(r["recorded_at"], datetime)
+                else datetime.fromisoformat(str(r["recorded_at"]).replace("Z", "+00:00"))
+            )
+            exp_dt = (
+                r["expires_at"]
+                if isinstance(r["expires_at"], datetime)
+                else datetime.fromisoformat(str(r["expires_at"]).replace("Z", "+00:00"))
+            )
+            vals.append(
+                (
+                    str(r["train_id"]),
+                    str(r["data_source"]),
+                    str(r["sensor_id"]),
+                    rec_dt,
+                    str(r["asset_tag"]),
+                    float(r["value"]),
+                    str(r.get("unit") or ""),
+                    float(r["lo_lo"]) if r.get("lo_lo") is not None else None,
+                    float(r["lo"]) if r.get("lo") is not None else None,
+                    float(r["hi"]) if r.get("hi") is not None else None,
+                    float(r["hi_hi"]) if r.get("hi_hi") is not None else None,
+                    float(r.get("ewma", r["value"])),
+                    float(r.get("z_score", 0.0)),
+                    str(r.get("severity") or "OK"),
+                    str(r.get("source_system") or "in-process-simulator"),
+                    str(r.get("ingested_by") or "system"),
+                    exp_dt,
+                )
+            )
+        self._batch_insert_or_update("TwinTelemetrySamples", cols, vals)
+        return len(vals)
+
+    def query_twin_telemetry_history(
+        self,
+        *,
+        train_id: str,
+        sensor_id: str,
+        data_source: str,
+        since_dt: datetime,
+        limit: int = 240,
+    ) -> list[dict[str, Any]]:
+        """Query historical telemetry points via anti-hotspot PK prefix scan (strictly isolated by data_source)."""
+        now_dt = datetime.now(timezone.utc)
+        if self.use_in_memory:
+            matched: list[dict[str, Any]] = []
+            for (tid, ds, sid, _ts), row in self._mem_twin_samples.items():
+                if tid != train_id or ds != data_source or sid != sensor_id:
+                    continue
+                rec_dt = datetime.fromisoformat(str(row["recorded_at"]).replace("Z", "+00:00"))
+                exp_dt = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+                if exp_dt <= now_dt or rec_dt < since_dt:
+                    continue
+                matched.append(dict(row))
+            matched.sort(key=lambda item: str(item["recorded_at"]), reverse=True)
+            return list(reversed(matched[:limit]))
+
+        db = self._get_database()
+        from google.cloud.spanner_v1 import param_types
+
+        sql = (
+            "SELECT train_id, data_source, sensor_id, recorded_at, asset_tag, value, unit, "
+            "tier1_breach, ewma, z_score, severity, source_system, ingested_by, expires_at "
+            "FROM TwinTelemetrySamples "
+            "WHERE train_id = @train_id AND data_source = @data_source AND sensor_id = @sensor_id "
+            "  AND recorded_at >= @since_dt AND expires_at > CURRENT_TIMESTAMP() "
+            "ORDER BY recorded_at DESC LIMIT @limit"
+        )
+        rows_out: list[dict[str, Any]] = []
+        with db.snapshot() as snap:
+            for r in snap.execute_sql(
+                sql,
+                params={
+                    "train_id": train_id,
+                    "data_source": data_source,
+                    "sensor_id": sensor_id,
+                    "since_dt": since_dt,
+                    "limit": int(limit),
+                },
+                param_types={
+                    "train_id": param_types.STRING,
+                    "data_source": param_types.STRING,
+                    "sensor_id": param_types.STRING,
+                    "since_dt": param_types.TIMESTAMP,
+                    "limit": param_types.INT64,
+                },
+            ):
+                rows_out.append(
+                    {
+                        "train_id": str(r[0]),
+                        "data_source": str(r[1]),
+                        "sensor_id": str(r[2]),
+                        "recorded_at": r[3].isoformat() if hasattr(r[3], "isoformat") else str(r[3]),
+                        "asset_tag": str(r[4]),
+                        "value": float(r[5]),
+                        "unit": str(r[6]),
+                        "tier1_breach": str(r[7] or "OK"),
+                        "ewma": float(r[8]),
+                        "z_score": float(r[9]),
+                        "severity": str(r[10]),
+                        "source_system": str(r[11]),
+                        "ingested_by": str(r[12] or ""),
+                        "expires_at": r[13].isoformat() if hasattr(r[13], "isoformat") else str(r[13]),
+                    }
+                )
+        return list(reversed(rows_out))
+
+    def upsert_twin_alarm_event(self, alarm: dict[str, Any]) -> None:
+        """Persist a Tier 1 or Tier 2 anomaly alarm event into Spanner TwinAlarmEvents with explicit TTL."""
+        tid = str(alarm["train_id"])
+        ds = str(alarm["data_source"])
+        aid = str(alarm["alarm_id"])
+        if self.use_in_memory:
+            stored = dict(alarm)
+            for k in ("detected_at", "acknowledged_at", "expires_at"):
+                if isinstance(stored.get(k), datetime):
+                    stored[k] = stored[k].isoformat()
+            self._mem_twin_alarms[(tid, ds, aid)] = stored
+            return
+
+        det_dt = (
+            alarm["detected_at"]
+            if isinstance(alarm["detected_at"], datetime)
+            else datetime.fromisoformat(str(alarm["detected_at"]).replace("Z", "+00:00"))
+        )
+        exp_dt = (
+            alarm["expires_at"]
+            if isinstance(alarm["expires_at"], datetime)
+            else datetime.fromisoformat(str(alarm["expires_at"]).replace("Z", "+00:00"))
+        )
+        ack_raw = alarm.get("acknowledged_at")
+        ack_dt = (
+            None
+            if not ack_raw
+            else (
+                ack_raw
+                if isinstance(ack_raw, datetime)
+                else datetime.fromisoformat(str(ack_raw).replace("Z", "+00:00"))
+            )
+        )
+        cols = [
+            "train_id",
+            "data_source",
+            "alarm_id",
+            "asset_tag",
+            "sensor_id",
+            "tier",
+            "severity",
+            "rule_name",
+            "message",
+            "current_value",
+            "threshold_value",
+            "unit",
+            "z_score",
+            "source_citation",
+            "source_system",
+            "detected_at",
+            "acknowledged",
+            "acknowledged_by",
+            "acknowledged_at",
+            "ack_note",
+            "expires_at",
+        ]
+        self._batch_insert_or_update(
+            "TwinAlarmEvents",
+            cols,
+            [
+                (
+                    tid,
+                    ds,
+                    aid,
+                    str(alarm["asset_tag"]),
+                    str(alarm["sensor_id"]),
+                    str(alarm["tier"]),
+                    str(alarm["severity"]),
+                    str(alarm["rule_name"]),
+                    str(alarm["message"]),
+                    float(alarm["current_value"]),
+                    float(alarm["threshold_value"]) if alarm.get("threshold_value") is not None else None,
+                    str(alarm.get("unit") or ""),
+                    float(alarm["z_score"]) if alarm.get("z_score") is not None else None,
+                    str(alarm.get("source_citation") or ""),
+                    str(alarm.get("source_system") or "in-process-simulator"),
+                    det_dt,
+                    bool(alarm.get("acknowledged", False)),
+                    str(alarm["acknowledged_by"]) if alarm.get("acknowledged_by") else None,
+                    ack_dt,
+                    str(alarm["ack_note"]) if alarm.get("ack_note") else None,
+                    exp_dt,
+                )
+            ],
+        )
+
+    def list_twin_alarm_events(
+        self,
+        *,
+        train_id: str,
+        data_source: str | None = None,
+        include_acknowledged: bool = True,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List non-expired alarm events for a train from Spanner TwinAlarmEvents."""
+        now_dt = datetime.now(timezone.utc)
+        if self.use_in_memory:
+            out = []
+            for (tid, ds, _aid), row in self._mem_twin_alarms.items():
+                if tid != train_id:
+                    continue
+                if data_source and ds != data_source:
+                    continue
+                if not include_acknowledged and bool(row.get("acknowledged")):
+                    continue
+                exp_dt = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+                if exp_dt <= now_dt:
+                    continue
+                out.append(dict(row))
+            out.sort(key=lambda r: str(r.get("detected_at", "")), reverse=True)
+            return out[:limit]
+
+        db = self._get_database()
+        from google.cloud.spanner_v1 import param_types
+
+        clauses = ["train_id = @train_id", "expires_at > CURRENT_TIMESTAMP()"]
+        params: dict[str, Any] = {"train_id": train_id, "limit": int(limit)}
+        ptypes: dict[str, Any] = {"train_id": param_types.STRING, "limit": param_types.INT64}
+        if data_source:
+            clauses.append("data_source = @data_source")
+            params["data_source"] = data_source
+            ptypes["data_source"] = param_types.STRING
+        if not include_acknowledged:
+            clauses.append("acknowledged = FALSE")
+        sql = (
+            "SELECT train_id, data_source, alarm_id, asset_tag, sensor_id, tier, severity, "
+            "rule_name, message, current_value, threshold_value, unit, z_score, source_citation, "
+            "source_system, detected_at, acknowledged, acknowledged_by, acknowledged_at, ack_note, expires_at "
+            f"FROM TwinAlarmEvents WHERE {' AND '.join(clauses)} "
+            "ORDER BY detected_at DESC LIMIT @limit"
+        )
+        out_rows: list[dict[str, Any]] = []
+        with db.snapshot() as snap:
+            for r in snap.execute_sql(sql, params=params, param_types=ptypes):
+                out_rows.append(
+                    {
+                        "train_id": str(r[0]),
+                        "data_source": str(r[1]),
+                        "alarm_id": str(r[2]),
+                        "asset_tag": str(r[3]),
+                        "sensor_id": str(r[4]),
+                        "tier": str(r[5]),
+                        "severity": str(r[6]),
+                        "rule_name": str(r[7]),
+                        "message": str(r[8]),
+                        "current_value": float(r[9]),
+                        "threshold_value": float(r[10]) if r[10] is not None else None,
+                        "unit": str(r[11]),
+                        "z_score": float(r[12]) if r[12] is not None else None,
+                        "source_citation": str(r[13] or ""),
+                        "source_system": str(r[14] or ""),
+                        "detected_at": r[15].isoformat() if hasattr(r[15], "isoformat") else str(r[15]),
+                        "acknowledged": bool(r[16]),
+                        "acknowledged_by": str(r[17]) if r[17] else None,
+                        "acknowledged_at": r[18].isoformat() if r[18] and hasattr(r[18], "isoformat") else None,
+                        "ack_note": str(r[19]) if r[19] else None,
+                        "expires_at": r[20].isoformat() if hasattr(r[20], "isoformat") else str(r[20]),
+                    }
+                )
+        return out_rows
+
+    def delete_unacknowledged_simulated_alarms(self, train_id: str) -> int:
+        """Delete unacknowledged SIMULATED alarms for a train on scenario switch / Reset Nominal."""
+        if self.use_in_memory:
+            victim_keys = [
+                k
+                for k, v in self._mem_twin_alarms.items()
+                if k[0] == train_id and k[1] == "SIMULATED" and not bool(v.get("acknowledged"))
+            ]
+            for k in victim_keys:
+                self._mem_twin_alarms.pop(k, None)
+            return len(victim_keys)
+
+        db = self._get_database()
+        from google.cloud.spanner_v1 import param_types
+
+        def _delete_txn(transaction: Any) -> int:
+            return int(
+                transaction.execute_update(
+                    "DELETE FROM TwinAlarmEvents "
+                    "WHERE train_id = @train_id AND data_source = 'SIMULATED' AND acknowledged = FALSE",
+                    params={"train_id": train_id},
+                    param_types={"train_id": param_types.STRING},
+                )
+            )
+
+        return int(db.run_in_transaction(_delete_txn))
+
+    def run_twin_ml_predict_anomaly(
+        self,
+        *,
+        train_id: str,
+        data_source: str,
+        window_seconds: int = 60,
+        fallback_snapshot_json: str = "",
+    ) -> dict[str, Any]:
+        """Run native Cloud Spanner ML.PREDICT(MODEL OkfTwinAnomalyModel, ...) joined with TwinSensorRules."""
+        if self.use_in_memory:
+            return {
+                "executed": False,
+                "mode": "LOCAL_STATISTICAL_DEGRADED",
+                "reason": "In-memory repository mode has no live Spanner ML.PREDICT endpoint.",
+            }
+
+        db = self._get_database()
+        from google.cloud.spanner_v1 import param_types
+
+        sql = f"""
+        WITH RecentWindow AS (
+          SELECT
+            s.sensor_id,
+            s.asset_tag,
+            ANY_VALUE(s.unit) AS unit,
+            ARRAY_AGG(s.value ORDER BY s.recorded_at DESC LIMIT 1)[OFFSET(0)] AS latest_val,
+            AVG(s.value) AS mean_val,
+            SQRT(GREATEST(0.0, AVG(s.value * s.value) - AVG(s.value) * AVG(s.value))) AS std_val,
+            ARRAY_AGG(s.value ORDER BY s.recorded_at DESC LIMIT 1)[OFFSET(0)] -
+            ARRAY_AGG(s.value ORDER BY s.recorded_at ASC LIMIT 1)[OFFSET(0)] AS delta_val,
+            ARRAY_AGG(s.z_score ORDER BY s.recorded_at DESC LIMIT 1)[OFFSET(0)] AS latest_z,
+            ANY_VALUE(r.nominal) AS rule_nominal,
+            ANY_VALUE(r.lo) AS rule_lo,
+            ANY_VALUE(r.hi) AS rule_hi,
+            COUNT(*) AS sample_count
+          FROM TwinTelemetrySamples s
+          LEFT JOIN TwinSensorRules r
+            ON r.train_id = s.train_id AND r.sensor_id = s.sensor_id
+          WHERE s.train_id = @train_id
+            AND s.data_source = @data_source
+            AND s.recorded_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @window_sec SECOND)
+            AND s.expires_at > CURRENT_TIMESTAMP()
+          GROUP BY s.sensor_id, s.asset_tag
+        ),
+        PromptPayload AS (
+          SELECT CONCAT(
+            'You are an industrial process anomaly classifier. Analyze this multivariate sensor window for train ',
+            @train_id,
+            '. IMPORTANT: Evaluate each sensor strictly against its OWN nominal and [lo..hi] band (different trains or suction vs discharge sensors naturally have different nominals; NEVER flag a sensor that is near its own nominal and |z|<2.5). ',
+            'If all sensors are near their own nominal with small |z|, return is_anomaly=false and severity="OK". ',
+            'Return STRICT JSON only with keys: is_anomaly (bool), anomaly_pattern (short snake_case), ',
+            'severity (OK|DRIFT|WARNING|HIGH), confidence (0.0-1.0), correlated_sensors (array of sensor_id strings WITHOUT @asset_tag), ',
+            'reason (concise 1-sentence engineering explanation). Telemetry window: ',
+            COALESCE(
+              STRING_AGG(
+                CONCAT(
+                  sensor_id, ' (asset=', asset_tag, '): val=', CAST(ROUND(latest_val, 2) AS STRING), ' ', unit,
+                  ', nominal=', COALESCE(CAST(ROUND(rule_nominal, 1) AS STRING), 'n/a'),
+                  ', band=[', COALESCE(CAST(ROUND(rule_lo, 1) AS STRING), '-'), '..', COALESCE(CAST(ROUND(rule_hi, 1) AS STRING), '-'), ']',
+                  ', z=', CAST(ROUND(latest_z, 2) AS STRING),
+                  ', delta=', CAST(ROUND(delta_val, 2) AS STRING),
+                  ', n=', CAST(sample_count AS STRING)
+                ),
+                '; '
+              ),
+              @fallback_json
+            )
+          ) AS prompt
+          FROM RecentWindow
+        )
+        SELECT content
+        FROM ML.PREDICT(
+          MODEL {self.twin_anomaly_model_name},
+          (SELECT prompt FROM PromptPayload)
+        )
+        """
+        with db.snapshot() as snap:
+            rows = list(
+                snap.execute_sql(
+                    sql,
+                    params={
+                        "train_id": train_id,
+                        "data_source": data_source,
+                        "window_sec": int(max(15, min(300, window_seconds))),
+                        "fallback_json": fallback_snapshot_json or "[]",
+                    },
+                    param_types={
+                        "train_id": param_types.STRING,
+                        "data_source": param_types.STRING,
+                        "window_sec": param_types.INT64,
+                        "fallback_json": param_types.STRING,
+                    },
+                )
+            )
+        raw_text = str(rows[0][0]) if rows and rows[0] and rows[0][0] is not None else ""
+        return {
+            "executed": True,
+            "mode": "SPANNER_ML_PREDICT",
+            "raw_content": raw_text,
         }
 
 

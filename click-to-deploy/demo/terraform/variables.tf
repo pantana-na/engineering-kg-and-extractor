@@ -1,8 +1,3 @@
-variable "project_id" {
-  description = "Target Google Cloud / Argolis project ID for Demo 2403 deployment"
-  type        = string
-}
-
 variable "region" {
   description = "Target Google Cloud region for Cloud Run, Cloud Spanner, GCS, Artifact Registry, and Dataplex"
   type        = string
@@ -17,12 +12,6 @@ variable "iap_access_members" {
 
 variable "seed_preextracted_data" {
   description = "When true (default), uploads pre-extracted OKF .md bundle (335 files) + cached vision sheets (67 sheets) and automatically executes okf-pipeline-job (JOB_MODE=sync) so Cloud Spanner & Dataplex are populated out-of-the-box."
-  type        = bool
-  default     = true
-}
-
-variable "enable_apis" {
-  description = "Idempotently enable all required Google Cloud APIs in the target project"
   type        = bool
   default     = true
 }
@@ -107,6 +96,24 @@ variable "extracter_default_model" {
 
 variable "query_default_model" {
   description = "Default Gemini 4 model for Spanner Graph-RAG Query Agent"
+  type        = string
+  default     = "gemini-4-hydrogen"
+}
+
+variable "twin_default_model" {
+  description = "Default Gemini 4 model for Live Digital Twin Tier 2 ML.PREDICT & Tier 3 Read-Only RCA"
+  type        = string
+  default     = "gemini-4-hydrogen"
+}
+
+variable "twin_thinking_level" {
+  description = "Default Gemini thinking budget for Live Digital Twin AI diagnosis (auto-fallback to LOW)"
+  type        = string
+  default     = "MEDIUM"
+}
+
+variable "spanner_twin_anomaly_model" {
+  description = "Vertex AI Gemini model registered in Cloud Spanner remote model OkfTwinAnomalyModel"
   type        = string
   default     = "gemini-4-hydrogen"
 }

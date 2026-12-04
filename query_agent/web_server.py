@@ -660,12 +660,15 @@ async def _execute_query_job(
             parts=[types.Part.from_text(text=prompt_with_context)],
         )
 
+        from google.adk.agents.run_config import RunConfig, StreamingMode
+
         final_text_parts: list[str] = []
 
         async for event in runner.run_async(
             user_id="workbench_user",
             session_id=session_id,
             new_message=content,
+            run_config=RunConfig(streaming_mode=StreamingMode.SSE),
         ):
             if routing_step["status"] == "RUNNING":
                 t_first_ev = time.perf_counter()
@@ -677,9 +680,11 @@ async def _execute_query_job(
                 )
                 t_phase_cursor = t_first_ev
 
+            if getattr(event, "partial", False):
+                continue
             if event.content and event.content.parts:
                 for part in event.content.parts:
-                    if getattr(part, "text", None):
+                    if getattr(part, "text", None) and not getattr(part, "thought", False):
                         final_text_parts.append(part.text)
 
         t_job_end = time.perf_counter()

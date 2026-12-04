@@ -57,8 +57,8 @@ class DataplexCatalogAndLineageSync:
         total_lineage_edges = int(extraction_summary.get("total_lineage_edges", 0))
         domain_profile = str(extraction_summary.get("domain_profile", "process_manufacturing_plant"))
 
-        entries_synced = 3
-        lineage_events_emitted = 2
+        entries_synced = 4
+        lineage_events_emitted = 3
         status = "SYNCED_DRY_RUN" if dry_run else "SYNCED_LIVE"
 
         if not dry_run:
@@ -211,6 +211,30 @@ class DataplexCatalogAndLineageSync:
                     "immutability_policy": "READ_ONLY_ENFORCED",
                 },
             },
+            {
+                "entry_id": "okf_spanner_digital_twin_telemetry",
+                "dataplex_entry_name": (
+                    f"projects/{self.project_id}/locations/{self.catalog_location}/"
+                    f"entryGroups/{self.dataplex_entry_group_id}/entries/okf-spanner-digital-twin-telemetry"
+                ),
+                "fully_qualified_name": f"{spanner_fqn}.digital_twin",
+                "linked_resource": (
+                    f"//spanner.googleapis.com/projects/{self.project_id}/instances/"
+                    f"{self.spanner_instance_id}/databases/{self.spanner_database_id}"
+                ),
+                "display_name": "OKF Live Digital Twin Telemetry, Sensor Rules & ML.PREDICT Alarm Store",
+                "governance_tags": {
+                    "template": self.tag_template_id,
+                    "aspect_type": self.dataplex_aspect_type_id,
+                    "domain_profile": "process_manufacturing_plant",
+                    "tables": "TwinSensorRules, TwinControlState, TwinTelemetrySamples (GENERATED tier1_breach), TwinAlarmEvents",
+                    "data_source_isolation": "SIMULATED (24h/7d TTL) | LIVE_INGEST (30d/90d TTL)",
+                    "anomaly_ml_model": "OkfTwinAnomalyModel (Spanner ML.PREDICT -> Vertex AI Gemini 4 Hydrogen)",
+                    "total_twin_rules": live_counts.get("total_twin_rules", 0),
+                    "total_twin_alarms": live_counts.get("total_twin_alarms", 0),
+                    "last_synced_at": now_iso,
+                },
+            },
         ]
 
         openlineage_topology = [
@@ -218,7 +242,7 @@ class DataplexCatalogAndLineageSync:
                 "process_name": "extracter_agent_synthesis_v3",
                 "source_fqn": gcs_raw_fqn,
                 "target_fqn": gcs_bundle_fqn,
-                "description": "Autonomous multimodal synthesis of raw PDFs into 150 OKF Markdown files with inline provenance citations.",
+                "description": "Autonomous multimodal synthesis of raw PDFs into OKF Markdown files with inline provenance citations.",
             },
             {
                 "process_name": "okf_spanner_graph_and_lineage_ingestion",
@@ -227,6 +251,15 @@ class DataplexCatalogAndLineageSync:
                 "description": (
                     "Automated extraction of Spanner Graph nodes/edges, 768-d text-embedding-005 vectors, "
                     "TOKENLIST full-text indexes, and claim-level DERIVED_FROM FactLineageEdges."
+                ),
+            },
+            {
+                "process_name": "okf_digital_twin_telemetry_and_ml_anomaly",
+                "source_fqn": spanner_fqn,
+                "target_fqn": f"{spanner_fqn}.digital_twin",
+                "description": (
+                    "Dynamic Digital Twin grounding from OkfKnowledgeGraph into TwinSensorRules, finite-TTL "
+                    "TwinTelemetrySamples (SIMULATED vs LIVE_INGEST PK isolation), and Spanner ML.PREDICT Tier 2 anomaly events."
                 ),
             },
         ]
@@ -370,6 +403,17 @@ class DataplexCatalogAndLineageSync:
                 "Immutable Raw Engineering PDFs (Datasheets, P&IDs, Manuals, Standards)",
                 "Immutable raw engineering PDF source archive",
             ),
+            (
+                "okf-spanner-digital-twin-telemetry",
+                f"spanner:{self.project_id}.regional-{self.location}.{self.spanner_instance_id}.{self.spanner_database_id}.digital_twin",
+                f"//spanner.googleapis.com/projects/{self.project_id}/instances/{self.spanner_instance_id}/databases/{self.spanner_database_id}",
+                "cloud_spanner",
+                "OKF Live Digital Twin Telemetry, Sensor Rules & ML.PREDICT Alarm Store",
+                (
+                    "TTL-governed Digital Twin tables (TwinSensorRules, TwinControlState, "
+                    "TwinTelemetrySamples with GENERATED tier1_breach, TwinAlarmEvents) + OkfTwinAnomalyModel"
+                ),
+            ),
         ]
 
         synced_count = 0
@@ -439,6 +483,29 @@ class DataplexCatalogAndLineageSync:
                     {
                         "namespace": bucket_ns,
                         "name": f"spanner-{self.spanner_instance_id}-{self.spanner_database_id}",
+                    }
+                ],
+            },
+            {
+                "schemaURL": "https://openlineage.io/spec/1-0-5/OpenLineage.json#/definitions/RunEvent",
+                "eventType": "COMPLETE",
+                "eventTime": now_iso,
+                "run": {"runId": str(uuid.uuid4())},
+                "job": {
+                    "namespace": self.project_id,
+                    "name": "okf_digital_twin_telemetry_and_ml_anomaly",
+                },
+                "producer": "https://github.com/openlineage/OpenLineage/tree/1.0.0/client/python",
+                "inputs": [
+                    {
+                        "namespace": bucket_ns,
+                        "name": f"spanner-{self.spanner_instance_id}-{self.spanner_database_id}",
+                    }
+                ],
+                "outputs": [
+                    {
+                        "namespace": bucket_ns,
+                        "name": f"spanner-{self.spanner_instance_id}-{self.spanner_database_id}-digital-twin",
                     }
                 ],
             },

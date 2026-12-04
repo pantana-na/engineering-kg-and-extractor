@@ -565,15 +565,90 @@ def extract_image_multimodal_summary(
 
 
 
+VISION_PRIMARY_THINKING_LEVEL: str = "MEDIUM"
 VISION_FALLBACK_MODEL: str = "gemini-4-hydrogen"
 VISION_FALLBACK_THINKING_LEVEL: str = "LOW"
+DEFAULT_EXTRACTER_SLICE_MAX_PAGES: int = 20
+
+
+def compute_pdf_page_slices(
+    total_pages: int,
+    slice_size: int = DEFAULT_EXTRACTER_SLICE_MAX_PAGES,
+) -> list[tuple[int, int]]:
+    """Partition 1..total_pages into contiguous `(start_page_1_indexed, max_pages)` slices for Map-Reduce extraction."""
+    if total_pages <= 0:
+        return []
+    eff_slice = max(1, int(slice_size))
+    return [
+        (start, min(eff_slice, total_pages - start + 1))
+        for start in range(1, total_pages + 1, eff_slice)
+    ]
+
+
+def get_extracter_slice_max_pages() -> int:
+    """Return configured Map-Reduce slice size in pages (default: 20 via EXTRACTER_SLICE_MAX_PAGES)."""
+    raw = os.getenv("EXTRACTER_SLICE_MAX_PAGES", str(DEFAULT_EXTRACTER_SLICE_MAX_PAGES)).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_EXTRACTER_SLICE_MAX_PAGES
+
+
+def build_pdf_slice_prompt(
+    *,
+    base_prompt: str,
+    rel_path: str,
+    start_page: int,
+    max_pages: int,
+    total_pages: int,
+    slice_index: int,
+    total_slices: int,
+) -> str:
+    """Construct a deterministic Map-Reduce page-slice instruction for multi-page (>20p) PDF extraction."""
+    end_page = min(total_pages, start_page + max(1, max_pages) - 1)
+    index_note = (
+        "This is the FINAL slice: run build_okf_indexes_and_validate_tool() after writing concepts."
+        if slice_index == total_slices
+        else "Intermediate slice: skip build_okf_indexes_and_validate_tool() until the final slice."
+    )
+    return (
+        f"{base_prompt}\n\n"
+        f"[MAP-REDUCE SLICE {slice_index}/{total_slices}: Pages {start_page}-{end_page} of {total_pages} "
+        f"for '{rel_path}']\n"
+        f"- Call process_raw_pdf_tool with start_page={start_page} and max_pages={max_pages} ONLY.\n"
+        f"- Use `existing_bundle_matches` from process_raw_pdf_tool to skip unnecessary not_found lookups.\n"
+        f"- Upsert every concept discovered in Pages {start_page}-{end_page} with merge_existing=True.\n"
+        f"- {index_note}"
+    )
+
+
+def _extract_non_thought_text(chunk_or_resp: Any) -> str:
+    """Extract non-thought text from a Gemini response/chunk, excluding internal thought tokens."""
+    candidates = getattr(chunk_or_resp, "candidates", None) or ()
+    saw_parts = False
+    collected: list[str] = []
+    for cand in candidates:
+        content = getattr(cand, "content", None)
+        parts = getattr(content, "parts", None) if content is not None else None
+        if parts:
+            saw_parts = True
+            for part in parts:
+                if getattr(part, "thought", False):
+                    continue
+                ptxt = getattr(part, "text", None)
+                if ptxt:
+                    collected.append(str(ptxt))
+    if saw_parts:
+        return "".join(collected)
+    fallback_txt = getattr(chunk_or_resp, "text", None)
+    return str(fallback_txt) if fallback_txt else ""
 
 
 def _build_fallback_gen_config(gen_cfg: Any, thinking_level: str) -> Any:
-    """Return a copy of GenerateContentConfig with bounded thinking_level for fast fallback vision streaming."""
+    """Return a copy of GenerateContentConfig with bounded thinking_level and include_thoughts keep-alives."""
     from google.genai import types
 
-    tc = types.ThinkingConfig(thinking_level=thinking_level)
+    tc = types.ThinkingConfig(thinking_level=thinking_level, include_thoughts=True)
     if gen_cfg is None:
         return types.GenerateContentConfig(thinking_config=tc)
     if hasattr(gen_cfg, "model_copy"):
@@ -596,9 +671,9 @@ def _invoke_multimodal_streaming_with_fallback(
 ) -> tuple[str, str, bool]:
     """Stream multimodal vision response with single-layer HTTP retries and automatic failover to gemini-4-hydrogen.
 
-    Primary model runs with full default thinking untouched. Only the fallback pass applies a bounded
-    `ThinkingConfig(thinking_level="LOW")` (verified for Gemini 4) to slash Time-To-First-Byte well
-    below Vertex AI's server-side 504 deadline.
+    Primary selected model runs with `ThinkingConfig(thinking_level="MEDIUM")` (configurable via
+    `VISION_PRIMARY_THINKING_LEVEL`), and automatically fails over to `gemini-4-hydrogen` with
+    `ThinkingConfig(thinking_level="LOW")` (`VISION_FALLBACK_THINKING_LEVEL`) on timeout/504/empty stream.
     """
     from google import genai
     from google.genai import types
@@ -616,6 +691,12 @@ def _invoke_multimodal_streaming_with_fallback(
         os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "true").lower() in ("true", "1")
         or os.getenv("GOOGLE_GENAI_USE_ENTERPRISE", "").lower() in ("true", "1")
     )
+    primary_level = (
+        os.getenv("VISION_PRIMARY_THINKING_LEVEL", VISION_PRIMARY_THINKING_LEVEL)
+        .strip()
+        .upper()
+        or VISION_PRIMARY_THINKING_LEVEL
+    )
     fallback_level = (
         os.getenv("VISION_FALLBACK_THINKING_LEVEL", VISION_FALLBACK_THINKING_LEVEL)
         .strip()
@@ -632,7 +713,7 @@ def _invoke_multimodal_streaming_with_fallback(
         effective_cfg = (
             _build_fallback_gen_config(gen_cfg, fallback_level)
             if used_fallback
-            else gen_cfg
+            else _build_fallback_gen_config(gen_cfg, primary_level)
         )
         if used_fallback:
             logging.getLogger(__name__).warning(
@@ -677,7 +758,7 @@ def _invoke_multimodal_streaming_with_fallback(
                     contents=contents,
                     config=effective_cfg,
                 ):
-                    txt = getattr(chunk, "text", None)
+                    txt = _extract_non_thought_text(chunk)
                     if txt:
                         chunks.append(txt)
                     for cand in getattr(chunk, "candidates", None) or ():
@@ -699,7 +780,7 @@ def _invoke_multimodal_streaming_with_fallback(
                         fr_str = str(fr)
                         if fr_str and fr_str not in finish_reasons:
                             finish_reasons.append(fr_str)
-                text_out = resp.text or ""
+                text_out = _extract_non_thought_text(resp)
             if len(text_out.strip()) < 25:
                 raise RuntimeError(
                     f"Empty/truncated vision response from {model_name} "
@@ -1231,11 +1312,16 @@ def extract_pdf_multimodal_summary(
             prompt_hint=prompt_hint,
         )
 
-    # Multi-sheet PDF (> effective_window pages): build page windows across all sheets up to 150 pages
-    if total_pages <= 150:
+    # R7 Fix: Apply explicit start_page/max_pages slices BEFORE >150-page fallback sampling
+    # so Map-Reduce 20-page slicing achieves 100% page coverage on 150-500+ page documents.
+    if has_page_slice:
+        start_idx = max(0, start_page - 1)
+        end_idx = min(total_pages, start_idx + max(1, max_pages))
+        target_indices = list(range(start_idx, end_idx))
+    elif total_pages <= 150:
         target_indices = list(range(total_pages))
     else:
-        # For 300+ page prose operating manuals, extract TOC + low-text/diagram pages
+        # For >150-page unsliced prose operating manuals, extract TOC + low-text/diagram pages
         target_indices = list(range(min(effective_window * 2, total_pages)))
         for idx in range(effective_window * 2, total_pages):
             try:
@@ -1245,11 +1331,6 @@ def extract_pdf_multimodal_summary(
             if txt_len < 1300:
                 target_indices.append(idx)
         target_indices = target_indices[: effective_window * 8]
-
-    if has_page_slice:
-        start_idx = max(0, start_page - 1)
-        end_idx = start_idx + max(1, max_pages)
-        target_indices = [idx for idx in target_indices if start_idx <= idx < end_idx]
 
     if page_query and page_query.strip() and reader is not None:
         q_tokens = [

@@ -303,6 +303,108 @@ def find_raw_documents_tool(
     }
 
 
+def _find_existing_bundle_matches(
+    tag_candidates: list[str],
+    pdf_stem: str,
+    bundle_root: Path | None = None,
+    max_per_category: int = 20,
+) -> dict[str, list[str]]:
+    """Deterministically match post-Vision tag candidates & document stem against existing OKF bundle concepts (<5ms)."""
+    cfg = get_config()
+    root = (bundle_root or cfg.output_bundle_dir).resolve()
+    result: dict[str, list[str]] = {"equipment": [], "sources": [], "units": []}
+    if not root.exists():
+        return result
+
+    def _norm(val: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", str(val or "").lower())
+
+    norm_tags: set[str] = set()
+    stem_tokens = re.findall(r"[A-Za-z]{1,4}-?\d{2,5}[A-Za-z]{0,2}", pdf_stem or "")
+    for t in list(tag_candidates or []) + stem_tokens:
+        nt = _norm(t)
+        if len(nt) >= 3:
+            norm_tags.add(nt)
+            # Also match base tag without trailing A/B/AB train suffix
+            base = re.sub(r"(?:ab|[a-z])$", "", nt)
+            if len(base) >= 3:
+                norm_tags.add(base)
+
+    stem_norm = _norm(pdf_stem)
+    stem_code = _norm(pdf_stem.split("_")[0]) if pdf_stem else ""
+
+    eq_dir = root / "equipment"
+    if eq_dir.is_dir() and norm_tags:
+        seen_eq: set[str] = set()
+        for md in sorted(eq_dir.glob("*.md")):
+            if md.name.startswith(".") or md.name.lower() in ("index.md", "log.md"):
+                continue
+            try:
+                resolved = md.resolve()
+                if not resolved.is_relative_to(root):
+                    continue
+            except OSError:
+                continue
+            f_norm = _norm(md.stem)
+            f_base = re.sub(r"(?:ab|[a-z])$", "", f_norm)
+            if f_norm in norm_tags or (len(f_base) >= 3 and f_base in norm_tags):
+                cid = f"equipment/{md.stem}"
+                if cid not in seen_eq:
+                    seen_eq.add(cid)
+                    result["equipment"].append(cid)
+                    if len(result["equipment"]) >= max_per_category:
+                        break
+
+    src_dir = root / "sources"
+    if src_dir.is_dir() and (stem_norm or stem_code):
+        seen_src: set[str] = set()
+        for md in sorted(src_dir.glob("*.md")):
+            if md.name.startswith(".") or md.name.lower() in ("index.md", "log.md"):
+                continue
+            try:
+                resolved = md.resolve()
+                if not resolved.is_relative_to(root):
+                    continue
+            except OSError:
+                continue
+            f_norm = _norm(md.stem)
+            if (stem_norm and (stem_norm in f_norm or f_norm in stem_norm)) or (
+                len(stem_code) >= 5 and stem_code in f_norm
+            ):
+                cid = f"sources/{md.stem}"
+                if cid not in seen_src:
+                    seen_src.add(cid)
+                    result["sources"].append(cid)
+                    if len(result["sources"]) >= max_per_category:
+                        break
+
+    units_dir = root / "units"
+    if units_dir.is_dir() and (norm_tags or stem_norm):
+        seen_u: set[str] = set()
+        for md in sorted(units_dir.glob("*.md")):
+            if md.name.startswith(".") or md.name.lower() in ("index.md", "log.md"):
+                continue
+            try:
+                resolved = md.resolve()
+                if not resolved.is_relative_to(root):
+                    continue
+            except OSError:
+                continue
+            u_norm = _norm(md.stem)
+            if len(u_norm) >= 2 and (
+                (stem_norm and u_norm in stem_norm)
+                or any(t.startswith(u_norm) for t in norm_tags)
+            ):
+                cid = f"units/{md.stem}"
+                if cid not in seen_u:
+                    seen_u.add(cid)
+                    result["units"].append(cid)
+                    if len(result["units"]) >= max_per_category:
+                        break
+
+    return result
+
+
 def _select_document_pages(
     pages: list[dict[str, Any]],
     max_pages: int = 150,
@@ -566,6 +668,32 @@ def process_raw_pdf_tool(
         combined_text = f"{target_path.stem} {full_text}"
         tag_candidates = extract_equipment_tag_candidates(combined_text)
 
+        # R6 Fix: Deterministic post-Vision auto-match against existing OKF bundle (<5ms)
+        # so the ADK orchestrator never wastes turns probing non-existent concepts.
+        existing_bundle_matches = _find_existing_bundle_matches(
+            tag_candidates=tag_candidates,
+            pdf_stem=target_path.stem,
+            bundle_root=cfg.output_bundle_dir,
+        )
+
+        # R7 Fix: Explicit sampling & slice telemetry so omissions are never silent
+        total_pages_count = int(meta.get("page_count") or len(pages) or 0)
+        has_explicit_slice = bool(start_page > 1 or max_pages < total_pages_count)
+        sampling_applied = bool(
+            total_pages_count > 150 and not has_explicit_slice and not (page_query and page_query.strip())
+        )
+        slice_start_actual = (
+            int(limited_pages[0]["page_number"]) if limited_pages else max(1, start_page)
+        )
+        slice_end_actual = (
+            int(limited_pages[-1]["page_number"])
+            if limited_pages
+            else min(total_pages_count, slice_start_actual + max(1, max_pages) - 1)
+        )
+        omitted_page_count = (
+            max(0, total_pages_count - len(limited_pages)) if sampling_applied else 0
+        )
+
         rel_path = (
             str(target_path.resolve().relative_to(Path.cwd().resolve()))
             if target_path.resolve().is_relative_to(Path.cwd().resolve())
@@ -594,8 +722,13 @@ def process_raw_pdf_tool(
             "multimodal_ready": True,
             "multimodal_analysis": multimodal_analysis_out,
             "pages_processed": len(limited_pages),
-            "total_pages": meta["page_count"],
+            "total_pages": total_pages_count,
+            "slice_start_page": slice_start_actual,
+            "slice_end_page": slice_end_actual,
+            "sampling_applied": sampling_applied,
+            "omitted_page_count": omitted_page_count,
             "tag_candidates": tag_candidates,
+            "existing_bundle_matches": existing_bundle_matches,
             "pages": limited_pages,
         }
     except Exception as e:

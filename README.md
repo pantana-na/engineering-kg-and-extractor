@@ -20,11 +20,11 @@ This platform turns those raw files into a verified, queryable **Cloud Spanner K
 
 | Component | Purpose | Runtime & Default Model | Key Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Unified Web Workbench** (`okf-engineering-workbench`) | Single 2-tab web UI (**Query Agent** + **Extractor Studio**) with IAP Zero-Trust authentication | **Cloud Run Service** (`3600s` timeout, Pattern 1B Native IAP, zero `allUsers`) | Upload raw docs, run interactive or 24h batch extractions, inspect live Spanner graphs, node-focused Dataplex catalog, and multi-turn AI chat |
+| **Unified Web Workbench** (`okf-engineering-workbench`) | Single 3-tab web UI (**Knowledge Graph & Query** + **Extractor Studio** + **Live Digital Twin**) with IAP Zero-Trust authentication | **Cloud Run Service** (`3600s` timeout, Pattern 1B Native IAP, zero `allUsers`) | Upload raw docs, run interactive/24h batch extractions, inspect live Spanner graphs & Dataplex catalog, and monitor ISA-101 Live Digital Twins with Spanner `ML.PREDICT` |
 | **Batch Pipeline Worker** (`okf-pipeline-job`) | Long-running unattended multi-PDF extraction and full Spanner/Dataplex sync | **Cloud Run Job** (`4 vCPU / 8 GiB`, **`24h` timeout**) | Runs `extract`, `sync`, or `extract_and_sync` with live per-page GCS heartbeats and persistent job history |
 | **Agent 1: Extracter Agent** (`extracter_orchestrator`) | Reads raw engineering files and builds/merges OKF v0.2 `.md` knowledge bundles | **Google ADK / Vertex AI Agent Runtime**<br>Default: `gemini-4-carbon` (**8 Tools**) | 6 document extraction paths, 300-DPI 7-tile P&ID vision, streaming + `gemini-4-hydrogen` failover, Read-Merge-Upsert, MOC & conflict handling |
 | **Agent 2: Query Agent** (`okf_spanner_query_orchestrator`) | Grounded engineering Q&A, graph traversal, lineage & 5-stage HAZOP | **Google ADK / Vertex AI Agent Runtime**<br>Default: `gemini-4-hydrogen` (**7 Tools**) | ISO GQL graph traversal, Hybrid ANN Vector + FTS (RRF), backward/forward PDF lineage, 5-stage HAZOP, 100% Spanner-only reads |
-| **Knowledge Graph & Catalog** | Unified operational store for entities, facts, edges, vectors & governance | **Cloud Spanner Enterprise** + **Dataplex Universal Catalog** | `OkfKnowledgeGraph` (ISO GQL), `idx_okf_chunks_vec` ANN index (`text-embedding-005`), `TOKENLIST` FTS, deduplicated source provenance |
+| **Knowledge Graph & Catalog** | Unified operational store for entities, facts, edges, vectors, live twin telemetry & governance | **Cloud Spanner Enterprise** + **Dataplex Universal Catalog** | `OkfKnowledgeGraph` (ISO GQL), `idx_okf_chunks_vec` ANN index (`text-embedding-005`), `TOKENLIST` FTS, 4 TTL-governed Live Digital Twin tables + `OkfTwinAnomalyModel` (`ML.PREDICT`), 4 Dataplex catalog entries |
 
 ---
 
@@ -44,7 +44,7 @@ This platform turns those raw files into a verified, queryable **Cloud Spanner K
 
 ## 🧑‍🔧 1. For Engineers: Using the Unified Workbench
 
-Open the **Unified Engineering Workbench** (`okf-engineering-workbench`) in your browser (protected by Google Cloud Identity-Aware Proxy — no anonymous public access). Switch between two workspaces from the top navigation bar:
+Open the **Unified Engineering Workbench** (`okf-engineering-workbench`) in your browser (protected by Google Cloud Identity-Aware Proxy — no anonymous public access). Switch between three workspaces from the top navigation bar:
 
 ### Tab 1: 🔍 Query Agent (Explore Graph, Provenance & Ask Engineering Questions)
 - **Left Pane — Live Plant Hierarchy (`Cloud Spanner`):** Browse equipment grouped by **System → Equipment Class → Tag** (`Equipment`, `Instruments`, `OKF Concepts`, and `⚠️ Conflicts`), search instantly, or click **`↻ Sync Spanner`** to refresh.
@@ -69,6 +69,15 @@ Open the **Unified Engineering Workbench** (`okf-engineering-workbench`) in your
 - **Right Pane — Interactive Extraction & 24h Cloud Run Batch Jobs:**
   - **`Extract + Sync (Interactive)`:** Opens a sync-mode selector (**`INCREMENTAL`** pre-selected by default, or **`FULL_MIRROR`**), then runs the ADK extraction in a **detached background worker** with live incremental progress streaming. Even if you close or refresh your browser tab, the UI **automatically reconnects** to the running job, and an active-run banner locks competing actions until completion.
   - **`Jobs` Drawer (Cloud Run Batch Jobs):** Trigger unattended full-corpus `extract`, `sync`, or `extract_and_sync` jobs on `okf-pipeline-job` (up to **24 hours** runtime). Job status and history persist in GCS (`_job_status/*.json`) across container restarts and reconcile live with the Cloud Run Executions API.
+
+### Tab 3: 📡 Live Digital Twin (Real-Time ISA-101 P&ID Telemetry, Spanner TTL & `ML.PREDICT` Anomaly Detection)
+- **100% Dynamic Spanner Compiler:** Automatically discovers plant units/trains directly from Cloud Spanner (`EngineeringEntities`, `ProcessConnections`, `InstrumentControlEdges`, `FactAssertions`) into an interactive ISA-101 2D SVG schematic (`<= 18` physical nodes) with Light/Dark Industrial Blueprint styling.
+- **A+C Hybrid Telemetry & Finite-TTL Spanner Persistence:** Combines a shared multi-user in-process graph-coupled physics simulator (`SIMULATED`, 5s micro-batched, `24h` tick TTL / `7d` alarm TTL) with authenticated external SCADA/Pub/Sub ingestion (`POST /api/twin/telemetry` + `scripts/simulate_plant_telemetry.py`, `LIVE_INGEST`, `30d` tick TTL / `90d` alarm TTL) across 4 additive Spanner tables (`TwinSensorRules`, `TwinControlState`, `TwinTelemetrySamples` with Stored `GENERATED tier1_breach`, `TwinAlarmEvents`) registered as a 4th Dataplex Universal Catalog entry (`okf-spanner-digital-twin-telemetry`).
+- **3-Tier Hybrid Anomaly Detection & Read-Only AI RCA:**
+  - **Tier 1 (`T1 SPANNER LIMIT`):** Deterministic `< 0.05 ms` evaluation reading dynamic editable thresholds from Spanner `TwinSensorRules` (`PUT /api/twin/rules`, zero hardcoded limits).
+  - **Tier 2 (`T2 AI (ML.PREDICT)`):** Gated multivariate classification inside Cloud Spanner (`ML.PREDICT(MODEL OkfTwinAnomalyModel, ...)` joined with `TwinSensorRules` calling `gemini-4-hydrogen` at `locations/global`, with transparent `LOCAL_STATISTICAL_DEGRADED` fallback).
+  - **Tier 3 (`AI Advisory`):** On-demand Read-Only ADK Query Agent RCA (`POST /api/twin/diagnose/stream`, SAIF 2.0 zero actuation, 4 selectable Gemini 4 models defaulting to `gemini-4-hydrogen` `MEDIUM` → `LOW` failover).
+- **Interactive Controls & Trend Strip:** Fault injection (`Pump Cavitation`, `HX Tube Fouling`, `Overpressure → Relief`, `Valve / Interlock Violation`, `Loss of Cooling`, `Filter Clogging`), **What-If Isolate** with 2-hop Spanner blast radius, click-to-focus alarms, **Equipment Details** inspector with live rule editing, and `Live 60s / 15m / 1h / 24h` trend sparklines with `±2σ` envelopes.
 
 ---
 
@@ -300,21 +309,35 @@ gcloud auth application-default login
 PYTHONPATH=. .venv/bin/uvicorn unified_web.server:app --host 0.0.0.0 --port 8080 --reload
 ```
 
-### 7.4 Turnkey Argolis Click-to-Deploy (`/click-to-deploy`) & Shell Deployment (`./deploy.sh`)
+### 7.4 Turnkey Argolis Click-to-Deploy (`go/demos` UI & `/click-to-deploy`) & Shell Deployment (`./deploy.sh`)
+
+- **Option 1 (Recommended — 1-Click UI via `go/demos`):** Open **[go/demos/demo/2403](https://demospace.corp.goog/demo/2403)** and click the blue **`Click-To-Deploy`** button to automatically deploy into your Argolis Self-Managed Organization (~15 min). See [`docs/demo-guide.md`](./docs/demo-guide.md) for the step-by-step UI walkthrough and 5–7 minute live demo script.
 
 ```bash
-# Option 1 (Recommended for Argolis / go/demos): Turnkey Click-to-Deploy Terraform
-# Provisions APIs, VPC/NAT, Artifact Registry, Cloud Build, GCS + pre-extracted 335 OKF .md
-# files + 67 cached vision sheets, Cloud Spanner Enterprise + DDL v2, auto-populates Spanner
+# Option 2: Manual Two-Step C2D Terraform CLI (/click-to-deploy)
+# Provisions APIs, VPC/NAT, dedicated Cloud Build & Runtime SAs, Artifact Registry, GCS + pre-extracted
+# 335 OKF .md files + 67 cached vision sheets, Cloud Spanner Enterprise + DDL v2, auto-populates Spanner
 # & Dataplex via okf-pipeline-job (JOB_MODE=sync), and deploys IAP-protected okf-engineering-workbench
 # bound dynamically to the deploying project's Argolis organization domain (zero allUsers):
-cd click-to-deploy
+cd click-to-deploy/org_policy
 terraform init
-terraform apply -var="project_id=YOUR_ARGOLIS_PROJECT_ID" -var="region=asia-southeast1"
+terraform apply -var="project_id=YOUR_ARGOLIS_PROJECT_ID"
+
+cd ../demo/terraform
+terraform init
+terraform apply \
+  -var="project_id=YOUR_ARGOLIS_PROJECT_ID" \
+  -var="project_name=YOUR_PROJECT_NAME" \
+  -var="project_number=$(gcloud projects describe YOUR_ARGOLIS_PROJECT_ID --format='value(projectNumber)')" \
+  -var="org_id=$(gcloud projects get-ancestors YOUR_ARGOLIS_PROJECT_ID --format='value(id,type)' | awk '$2==\"organization\"{print $1; exit}')" \
+  -var="gcp_account_name=$(gcloud config get-value account)" \
+  -var="deployment_service_account_name=" \
+  -var="data_location=" \
+  -var="secret_stored_project="
 ```
 
 ```bash
-# Option 2: Shell bootstrap & multi-target deploy.sh (defaults unified_web to Cloud Run Native IAP)
+# Option 3: Shell bootstrap & multi-target deploy.sh (defaults unified_web to Cloud Run Native IAP)
 bash scripts/bootstrap_gcp_project.sh
 ./deploy.sh --target all
 
@@ -385,10 +408,12 @@ bash scripts/run_query_agent_eval_live.sh
 
 ```text
 ├── README.md                             # You are here — user & developer platform guide
-├── AGENTS.md                             # AI-SDLC, WAF 6-Pillar & SAIF 2.0 governance manual
 ├── .env.example                          # Unified environment variable reference (NONPROD_* / PROD_*)
 ├── Dockerfile                            # Unified Cloud Run image (Python 3.12 + poppler-utils + nonroot)
 ├── deploy.sh                             # Multi-target deployment CLI (infra, unified_web, pipeline_job, agents)
+├── click-to-deploy/                      # Official go/demos Argolis Click-To-Deploy Terraform Suite
+│   ├── org_policy/                       # Required Google Cloud APIs (20 APIs, 0 org-policy relaxations)
+│   └── demo/terraform/                   # Modular VPC, IAM, GCS, Spanner, Cloud Build, Seeder & IAP Cloud Run
 ├── unified_web/                          # Unified 2-Tab Engineering Workbench (FastAPI + Modular ESM UI)
 │   ├── server.py                         # REST, SSE, detached interactive worker, upload & Spanner/Dataplex APIs
 │   ├── jobs.py                           # Cloud Run Jobs v2 dispatcher + GCS job-status hydration & reconciliation
@@ -415,15 +440,10 @@ bash scripts/run_query_agent_eval_live.sh
 │   ├── pipeline_job_runner.py            # Cloud Run Job entrypoint (24h batch extract + Spanner/Dataplex sync)
 │   ├── ingest_okf_bundle_to_spanner.py   # Incremental / Full-Mirror Spanner sync CLI
 │   └── purge_and_reload_spanner.py       # Clean purge + reload CLI
-├── docs/                                 # Architecture Diagrams & Security Audit Reports
-│   ├── engineering-kg-workbench-architecture.md
-│   ├── high-level-system-architecture.html
-│   ├── data-ingestion-architecture.html
-│   └── codemender-security-audit-summary.md
-├── specs/                                # Spec-Driven Development (SDD) Artifacts
-│   ├── features/SPEC-20261120-UNIFIED-WORKBENCH-V2.md
-│   └── plan/README.md
+├── docs/                                 # Demo Guide & UI Screenshots
+│   ├── demo-guide.md                     # End-to-End go/demos Presentation & Click-To-Deploy Guide
+│   └── images/go-demos-click-to-deploy-ui.jpg
 ├── reference/raw/                        # STRICTLY READ-ONLY Source Engineering Documents (6 subfolders)
-├── tests/ & evals/                       # 229 Unit + Hypothesis PBT Tests & Live Agent Eval Harnesses
+├── tests/ & evals/                       # 241 Unit + Hypothesis PBT Tests & Live Agent Eval Harnesses
 └── terraform/                            # Declarative Infrastructure-as-Code (Cloud Run, Spanner, IAM)
 ```

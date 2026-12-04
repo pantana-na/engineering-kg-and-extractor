@@ -54,6 +54,14 @@ export async function fetchJson(url, options = {}) {
   return payload;
 }
 
+export async function postJson(url, body = {}, options = {}) {
+  return fetchJson(url, {
+    ...(options || {}),
+    method: "POST",
+    body: JSON.stringify(body ?? {}),
+  });
+}
+
 export async function streamSSE(url, body, onEvent) {
   const resp = await fetch(url, {
     method: "POST",

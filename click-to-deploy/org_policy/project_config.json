@@ -1,0 +1,25 @@
+{
+  "constraints": [],
+  "apis_to_enable": [
+    "orgpolicy.googleapis.com",
+    "serviceusage.googleapis.com",
+    "cloudresourcemanager.googleapis.com",
+    "iam.googleapis.com",
+    "compute.googleapis.com",
+    "run.googleapis.com",
+    "cloudbuild.googleapis.com",
+    "artifactregistry.googleapis.com",
+    "aiplatform.googleapis.com",
+    "spanner.googleapis.com",
+    "storage.googleapis.com",
+    "dataplex.googleapis.com",
+    "datalineage.googleapis.com",
+    "iap.googleapis.com",
+    "modelarmor.googleapis.com",
+    "dlp.googleapis.com",
+    "logging.googleapis.com",
+    "monitoring.googleapis.com",
+    "cloudtrace.googleapis.com",
+    "secretmanager.googleapis.com"
+  ]
+}

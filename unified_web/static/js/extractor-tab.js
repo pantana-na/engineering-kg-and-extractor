@@ -379,9 +379,9 @@ async function attachToInteractiveJob({
       if (data.status !== "RUNNING") {
         clearActiveJob();
         if (!doneHandled) {
-          if (data.status === "ERROR") {
-            telemetry.onError(data.error || "Extraction failed");
-            answerEl.innerHTML = `<span style="color:var(--rose)">Error: ${escapeHtml(data.error || "Extraction failed")}</span>`;
+          if (data.status === "ERROR" || data.status === "CANCELLED") {
+            telemetry.onError(data.error || (data.status === "CANCELLED" ? "Cancelled by user" : "Extraction failed"));
+            answerEl.innerHTML = `<span style="color:var(--rose)">${escapeHtml(data.error || (data.status === "CANCELLED" ? "Cancelled by user." : "Extraction failed"))}</span>`;
           } else {
             telemetry.onDone({ total_duration_ms: data.total_duration_ms });
             answerEl.innerHTML = renderMarkdown(data.reply_markdown || streamedText || "Done.");
@@ -510,7 +510,8 @@ function openRawDocument(doc) {
   renderFileList();
 
   document.getElementById("ext-viewer-title").textContent = doc.file_name;
-  document.getElementById("ext-viewer-subtitle").textContent = `reference/raw/${doc.relative_path}`;
+  const subEl = document.getElementById("ext-viewer-subtitle");
+  if (subEl) subEl.textContent = `reference/raw/${doc.relative_path}`;
   const actions = document.getElementById("ext-viewer-actions");
   actions.innerHTML = `
     <a class="wb-btn wb-btn-ghost wb-btn-sm" href="${escapeHtml(doc.url)}" target="_blank" rel="noopener">Open Raw</a>
@@ -518,7 +519,43 @@ function openRawDocument(doc) {
 
   const body = document.getElementById("ext-viewer-body");
   if (doc.file_name.toLowerCase().endsWith(".pdf")) {
-    body.innerHTML = `<iframe class="wb-pdf-frame" src="${escapeHtml(doc.url)}" title="${escapeHtml(doc.file_name)}"></iframe>`;
+    body.innerHTML = `
+      <div id="ext-large-pdf-advisory" class="hidden"></div>
+      <iframe class="wb-pdf-frame" src="${escapeHtml(doc.url)}" title="${escapeHtml(doc.file_name)}"></iframe>
+    `;
+    const reqPath = doc.relative_path;
+    const qs = new URLSearchParams({
+      subfolder: String(doc.subfolder || ""),
+      filename: String(doc.file_name || ""),
+    });
+    fetchJson(`/api/raw-pdf/metadata?${qs.toString()}`)
+      .then((meta) => {
+        if (state.extractor.selectedItem?.id !== reqPath) return;
+        const pages = Number(meta?.page_count || 0);
+        if (subEl && pages > 0) {
+          const sliceNote = meta?.will_use_map_reduce
+            ? ` · Map-Reduce (${meta.slice_count}×${meta.slice_size}p slices)`
+            : "";
+          subEl.textContent = `reference/raw/${doc.relative_path} · ${pages} pages${sliceNote}`;
+        }
+        const adv = document.getElementById("ext-large-pdf-advisory");
+        if (adv && meta?.recommend_batch) {
+          adv.className = "wb-batch-advisory";
+          adv.innerHTML = `
+            <div class="wb-batch-advisory-text">
+              <strong>Large PDF (${pages} pages · ${meta.slice_count} Map-Reduce slices):</strong>
+              Interactive runs safely in ${meta.slice_size}-page checkpointed slices, or use <strong>Batch Extract + Sync (Job)</strong> for a 60-min Cloud Run Job budget.
+            </div>
+            <button class="wb-btn wb-btn-secondary wb-btn-sm" id="btn-advisory-open-batch" ${isExtracting ? "disabled" : ""}>Batch Job &rarr;</button>
+          `;
+          adv.querySelector("#btn-advisory-open-batch")?.addEventListener("click", () => {
+            document.getElementById("btn-open-batch-modal")?.click();
+          });
+        }
+      })
+      .catch(() => {
+        // Non-blocking advisory: silently ignore metadata probe errors
+      });
   } else {
     body.innerHTML = `<div class="wb-welcome-card"><h3>${escapeHtml(doc.file_name)}</h3><p class="wb-muted">Office/tabular document ready for native OOXML ingestion. Click <strong>Extract + Sync (Interactive)</strong> above to extract immediately, or launch <strong>Batch Extract + Sync (Job)</strong>.</p></div>`;
   }
@@ -530,8 +567,25 @@ async function openOkfConcept(conceptId) {
 
   const body = document.getElementById("ext-viewer-body");
   body.innerHTML = `<div class="wb-empty">Loading ${escapeHtml(conceptId)}...</div>`;
+  const encodedPath = conceptId
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  const url = `/api/okf/${encodedPath}`;
+
   try {
-    const data = await fetchJson(`/api/okf/${encodeURI(conceptId)}`);
+    let data;
+    try {
+      data = await fetchJson(url);
+    } catch (firstErr) {
+      // Single bounded automatic retry for transient cold-start 503/network hiccups
+      if (firstErr?.status === 503 || firstErr?.status === 0 || !firstErr?.status) {
+        await sleep(400);
+        data = await fetchJson(url);
+      } else {
+        throw firstErr;
+      }
+    }
     const primaryPdf = data.resolved_pdf_sources?.[0]?.relative_path || null;
     state.extractor.selectedItem = {
       kind: "okf",
@@ -539,8 +593,9 @@ async function openOkfConcept(conceptId) {
       primary_pdf_path: primaryPdf,
     };
 
+    const cacheHint = data.cache_source === "gcs_on_demand" ? " · hydrated from GCS" : "";
     document.getElementById("ext-viewer-title").textContent = data.frontmatter?.title || conceptId;
-    document.getElementById("ext-viewer-subtitle").textContent = `${conceptId}.md · ${data.size_bytes} bytes · ${data.sources?.length || 0} source(s)`;
+    document.getElementById("ext-viewer-subtitle").textContent = `${conceptId}.md · ${data.size_bytes} bytes · ${data.sources?.length || 0} source(s)${cacheHint}`;
 
     const tagGuess = conceptId.includes("/") ? conceptId.split("/").pop() : conceptId;
     const actions = document.getElementById("ext-viewer-actions");
@@ -675,7 +730,18 @@ async function openOkfConcept(conceptId) {
       if (typeof onJumpToGraphCb === "function") onJumpToGraphCb(tagGuess);
     });
   } catch (err) {
-    body.innerHTML = `<div class="wb-empty">Error loading concept: ${escapeHtml(err.message)}</div>`;
+    if (err?.status === 503) {
+      body.innerHTML = `
+        <div class="wb-degraded-box">
+          <strong>Cloud Storage Temporarily Unavailable (Degraded Mode)</strong>
+          <span>${escapeHtml(err.message)}</span>
+          <div><button type="button" class="wb-btn wb-btn-secondary wb-btn-sm" id="btn-retry-okf-concept">Retry Load</button></div>
+        </div>
+      `;
+      body.querySelector("#btn-retry-okf-concept")?.addEventListener("click", () => openOkfConcept(conceptId));
+    } else {
+      body.innerHTML = `<div class="wb-empty">Error loading concept: ${escapeHtml(err.message)}</div>`;
+    }
   }
 }
 
@@ -835,6 +901,30 @@ export function initExtractorTab({ onJumpToGraph, onSpannerMutated, onQuickSyncS
 
   document.getElementById("btn-banner-open-assistant")?.addEventListener("click", () => {
     document.getElementById("ext-chat-drawer")?.classList.remove("hidden");
+  });
+
+  document.getElementById("btn-banner-cancel-extract")?.addEventListener("click", async () => {
+    const activeJobId = state.extractor.activeJobMeta?.jobId || loadSavedActiveJob()?.job_id;
+    if (!activeJobId) {
+      clearActiveJob();
+      setInteractiveLockout(false);
+      return;
+    }
+    try {
+      await fetchJson(`/api/extractor/interactive/${encodeURIComponent(activeJobId)}/cancel`, {
+        method: "POST",
+      });
+      clearActiveJob();
+      setInteractiveLockout(false);
+      showToast("Interactive extraction cancelled — any completed vision pages remain cached in GCS.", "ok");
+    } catch (err) {
+      if (err?.status === 404) {
+        clearActiveJob();
+        setInteractiveLockout(false);
+      } else {
+        showToast(`Cancel failed: ${err.message}`, "err");
+      }
+    }
   });
 
   document.addEventListener("keydown", (e) => {

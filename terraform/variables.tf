@@ -384,6 +384,24 @@ variable "query_default_model" {
   default     = "gemini-4-hydrogen"
 }
 
+variable "twin_default_model" {
+  description = "Default Gemini 4 model for Live Digital Twin Tier 2 ML.PREDICT & Tier 3 Read-Only RCA"
+  type        = string
+  default     = "gemini-4-hydrogen"
+}
+
+variable "twin_thinking_level" {
+  description = "Default Gemini thinking budget for Live Digital Twin AI diagnosis (auto-fallback to LOW)"
+  type        = string
+  default     = "MEDIUM"
+}
+
+variable "spanner_twin_anomaly_model" {
+  description = "Vertex AI Gemini model registered in Cloud Spanner remote model OkfTwinAnomalyModel"
+  type        = string
+  default     = "gemini-4-hydrogen"
+}
+
 variable "allowed_gemini_models" {
   description = "Comma-separated allowlist of selectable Gemini 4 models"
   type        = string

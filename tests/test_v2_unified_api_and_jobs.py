@@ -592,7 +592,8 @@ def test_multimodal_streaming_with_hydrogen_fallback_and_1page_pid_window(
         )
 
     assert called_models == ["gemini-4-carbon", "gemini-4-hydrogen"]
-    assert captured_configs[0].thinking_config is None
+    assert captured_configs[0].thinking_config is not None
+    assert str(captured_configs[0].thinking_config.thinking_level).endswith("MEDIUM")
     assert captured_configs[1].thinking_config is not None
     assert str(captured_configs[1].thinking_config.thinking_level).endswith("LOW")
     assert primary_cfg.thinking_config is None  # original primary config must not be mutated

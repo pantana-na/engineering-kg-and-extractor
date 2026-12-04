@@ -62,7 +62,10 @@ When fulfilling an extraction or bundle construction request (Mode A or Mode B),
    - For vector drawings (P&IDs, PFDs), the tool detects vector formats (`is_vector_drawing: True`) and prepares multimodal representations for visual interpretation.
 
 3. STEP 3: INCREMENTAL INSPECTION & CROSS-DOCUMENT RECONCILIATION (`inspect_existing_okf_concept_tool`)
-   - When processing raw files incrementally (or enriching an existing bundle), call `inspect_existing_okf_concept_tool(concept_id=...)` or `inspect_existing_okf_concept_tool(source_filter=...)` before updating shared multi-PDF concepts (`equipment/`, `units/`, `instruments/`, `procedures/`, `hazards/`, `hazop/`) so you can see what sections, table columns, parameters, and sources already exist in the OKF bundle.
+   - **ZERO-PROBE FAST PATH (`existing_bundle_matches`):** `process_raw_pdf_tool` automatically cross-checks all discovered equipment tags and document codes against the existing OKF bundle and returns `"existing_bundle_matches": {"equipment": [...], "sources": [...], "units": [...]}`.
+     * If `existing_bundle_matches` is empty (all lists empty — brand-new document/equipment), **DO NOT** run speculative `inspect_existing_okf_concept_tool` probes (`status=not_found`); proceed directly to STEP 4!
+     * If `existing_bundle_matches` contains existing concept IDs, call `inspect_existing_okf_concept_tool(concept_id=...)` **ONLY** for those matched concept IDs so you can verify existing values, `## <Heading>` structure, table columns, and cross-document conflicts before merging.
+   - If the prompt specifies a Map-Reduce page slice (`start_page` and `max_pages`), pass those EXACT `start_page` and `max_pages` arguments to `process_raw_pdf_tool` and upsert (`merge_existing=True`) all concepts discovered in that slice without re-reading earlier slices.
    - Both `generate_equipment_okf_tool` and `generate_okf_concept_tool` automatically perform **non-destructive Read-Merge-Upsert (`merge_existing=True`)** on existing concept files:
      * `generate_equipment_okf_tool` merges `design_data`, `operating_conditions`, `connections`, `instruments`, `hazards`, and `sources` by key.
      * `generate_okf_concept_tool` merges `## <Heading>` sections, Markdown table rows (keyed by the first column such as `Tag`, `Parameter`, or `Stream`), bullet lists, tags, and `sources` across PDFs. When enriching an existing concept, reuse its existing `## <Heading>` names and Markdown table column structure so new rows merge seamlessly.
@@ -129,7 +132,48 @@ When fulfilling an extraction or bundle construction request (Mode A or Mode B),
 """
 
 
-def create_extracter_agent(model_name: str | None = None) -> Agent:
+EXTRACTER_FALLBACK_MODEL: str = "gemini-4-hydrogen"
+EXTRACTER_FALLBACK_THINKING_LEVEL: str = "LOW"
+DEFAULT_EXTRACTER_LLM_HTTP_TIMEOUT_MS: int = 360_000
+DEFAULT_EXTRACTER_MAX_LLM_CALLS: int = 25
+
+
+def get_extracter_max_llm_calls() -> int:
+    """Return bounded SAIF DMS max_llm_calls budget per ADK extractor run/slice (default: 25)."""
+    import os
+
+    raw = os.getenv("EXTRACTER_MAX_LLM_CALLS", str(DEFAULT_EXTRACTER_MAX_LLM_CALLS)).strip()
+    try:
+        return max(5, int(raw))
+    except ValueError:
+        return DEFAULT_EXTRACTER_MAX_LLM_CALLS
+
+
+def is_deadline_exceeded_error(exc: BaseException) -> bool:
+    """Return True if an exception (or chained cause/context) represents a 504 DEADLINE_EXCEEDED or timeout."""
+    visited: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        if isinstance(cur, TimeoutError):
+            return True
+        code = getattr(cur, "code", None)
+        status_code = getattr(cur, "status_code", None)
+        if code == 504 or status_code == 504:
+            return True
+        msg = str(cur).upper()
+        if "DEADLINE_EXCEEDED" in msg or "DEADLINE EXPIRED BEFORE OPERATION COULD COMPLETE" in msg:
+            return True
+        if "504" in msg and ("DEADLINE" in msg or "GATEWAY" in msg or "TIMEOUT" in msg):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def create_extracter_agent(
+    model_name: str | None = None,
+    thinking_level: str | None = None,
+) -> Agent:
     """Factory to construct the ADK Root Extracter Agent with allowlisted Gemini 4 model & 4-point SAIF 2.0 hooks."""
     import os
 
@@ -141,17 +185,30 @@ def create_extracter_agent(model_name: str | None = None) -> Agent:
         resolved_model = validate_gemini_model(model_name, default=get_default_extracter_model())
     else:
         resolved_model = os.getenv("EXTRACTER_DEFAULT_MODEL", "").strip() or cfg.gemini_model
+    http_timeout_ms = int(
+        os.getenv("EXTRACTER_LLM_HTTP_TIMEOUT_MS", str(DEFAULT_EXTRACTER_LLM_HTTP_TIMEOUT_MS))
+    )
+    resolved_thinking_level = (
+        (thinking_level or os.getenv("EXTRACTER_THINKING_LEVEL", "MEDIUM")).strip().upper()
+        or "MEDIUM"
+    )
     retry_opts = types.HttpRetryOptions(
-        attempts=5,
+        attempts=2,
         initial_delay=2.0,
         exp_base=2.0,
         http_status_codes=[429, 500, 502, 503, 504],
+    )
+    http_opts = types.HttpOptions(
+        timeout=http_timeout_ms,
+        retry_options=retry_opts,
     )
     use_vertex = (
         os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1")
         or os.getenv("GOOGLE_GENAI_USE_ENTERPRISE", "").lower() in ("true", "1")
     )
-    client_kwargs = {"location": cfg.gemini_location} if use_vertex else None
+    client_kwargs: dict[str, object] = {"http_options": http_opts}
+    if use_vertex:
+        client_kwargs["location"] = cfg.gemini_location
     llm_model = Gemini(
         model=resolved_model,
         retry_options=retry_opts,
@@ -161,6 +218,12 @@ def create_extracter_agent(model_name: str | None = None) -> Agent:
         name="extracter_orchestrator",
         description="Autonomous chemical engineering knowledge extraction and OKF bundle publishing agent.",
         model=llm_model,
+        generate_content_config=types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(
+                thinking_level=resolved_thinking_level,
+                include_thoughts=True,
+            ),
+        ),
         instruction=ORCHESTRATOR_INSTRUCTIONS,
         tools=[
             find_raw_documents_tool,

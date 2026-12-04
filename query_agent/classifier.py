@@ -37,24 +37,33 @@ Provide explicit step-by-step reasoning and extract any equipment/instrument/lin
 class CognitiveQueryClassifier:
     """Cognitive query intent classifier powered by Vertex AI / Gemini."""
 
-    def __init__(self, client: genai.Client | None = None) -> None:
-        cfg = get_config()
-        self.model_name = cfg.gemini_model
+    def __init__(
+        self,
+        client: genai.Client | None = None,
+        model_name: str | None = None,
+    ) -> None:
+        from unified_web.models import get_default_query_model, validate_gemini_model
+
+        if model_name is not None:
+            self.model_name = validate_gemini_model(model_name, default=get_default_query_model())
+        else:
+            self.model_name = get_default_query_model()
         self._client = client
 
     @property
     def client(self) -> genai.Client:
         if self._client is None:
             cfg = get_config()
+            http_timeout_ms = int(os.getenv("QUERY_CLASSIFIER_TIMEOUT_MS", "45000"))
             retry_opts = types.HttpRetryOptions(
-                attempts=5,
+                attempts=2,
                 initial_delay=2.0,
-                max_delay=32.0,
+                max_delay=16.0,
                 exp_base=2.0,
                 jitter=1.0,
                 http_status_codes=[429, 500, 502, 503, 504],
             )
-            http_opts = types.HttpOptions(retry_options=retry_opts)
+            http_opts = types.HttpOptions(timeout=http_timeout_ms, retry_options=retry_opts)
             use_vertex = (
                 os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1")
                 or os.getenv("GOOGLE_GENAI_USE_ENTERPRISE", "").lower() in ("true", "1")
@@ -72,8 +81,11 @@ class CognitiveQueryClassifier:
 
     def classify_query(self, prompt: str) -> QueryIntentClassificationResult:
         """Classify the user query into a canonical QueryIntentCategory using model-driven reasoning."""
+        thinking_level = (
+            os.getenv("QUERY_CLASSIFIER_THINKING_LEVEL", "MEDIUM").strip().upper() or "MEDIUM"
+        )
         last_err: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 response = self.client.models.generate_content(
                     model=self.model_name,
@@ -83,6 +95,7 @@ class CognitiveQueryClassifier:
                         response_mime_type="application/json",
                         response_schema=QueryIntentClassificationResult,
                         temperature=0.0,
+                        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
                     ),
                 )
                 if response.parsed and isinstance(
@@ -92,7 +105,7 @@ class CognitiveQueryClassifier:
                 return QueryIntentClassificationResult.model_validate_json(response.text)
             except Exception as exc:
                 last_err = exc
-                if attempt < 2 and any(
+                if attempt < 1 and any(
                     code in str(exc) for code in ("500", "503", "429", "INTERNAL", "UNAVAILABLE")
                 ):
                     time.sleep(2.0 * (2**attempt))

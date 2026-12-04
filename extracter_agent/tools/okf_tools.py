@@ -70,6 +70,8 @@ _INSPECT_RAW_CHAR_THRESHOLD = 16_000
 _COMPACT_FM_CHAR_THRESHOLD = 6_000
 _INSPECT_MAX_BODY_CHARS = 10_000
 _MAX_SUMMARY_LIST_ITEMS = 40
+_INSPECT_FILTER_MAX_MATCHES = 25
+_INSPECT_FILTER_MAX_SOURCES = 5
 
 
 def _compact_frontmatter_for_context(
@@ -853,9 +855,18 @@ def inspect_existing_okf_concept_tool(
             haystack = (raw_text + " " + str(sources_list)).lower()
             if query not in haystack and (not query_prefix or query_prefix not in haystack):
                 continue
-        compact_sources = (
-            sources_list[:15] if isinstance(sources_list, list) and len(sources_list) > 15 else sources_list
-        )
+        compact_sources: list[str] = []
+        if isinstance(sources_list, list):
+            for s in sources_list[:_INSPECT_FILTER_MAX_SOURCES]:
+                if isinstance(s, dict):
+                    label = str(s.get("title") or "").strip()
+                    if not label:
+                        res = str(s.get("resource") or "").strip()
+                        label = Path(res).name if res else ""
+                    if label:
+                        compact_sources.append(label)
+                elif isinstance(s, str) and s.strip():
+                    compact_sources.append(Path(s.strip()).name)
         matches.append(
             {
                 "concept_id": rel_id,
@@ -871,7 +882,8 @@ def inspect_existing_okf_concept_tool(
         "bundle_dir": str(bundle_root),
         "source_filter": source_filter,
         "total_matches": len(matches),
-        "matches": matches[:80],
+        "truncated": len(matches) > _INSPECT_FILTER_MAX_MATCHES,
+        "matches": matches[:_INSPECT_FILTER_MAX_MATCHES],
     }
 
 

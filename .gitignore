@@ -47,3 +47,13 @@ evals/reports/
 _agents/
 specs/
 AGENTS.md
+
+# Generated AI-SDLC / SAST / WAF / Cost Reports under docs/ (keep only demo-guide.md & images/)
+docs/codemender-*.md
+docs/waf-saif-review_*.md
+docs/gcp_cost_estimate_*.md
+docs/*-architecture.md
+docs/*-architecture.html
+docs/spanner-graph-and-knowledge-catalog-schema.md
+docs/spanner-graph-and-knowledge-catalog-schema.html
+docs/README.md

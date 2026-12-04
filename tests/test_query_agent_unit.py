@@ -435,10 +435,10 @@ def test_all_seven_function_tools_and_multistage_hazop(
         assert res6["found"] is True
         assert "Design Pressure" in res6["body_markdown"]
 
-        # Tool 7: sync_or_inspect_knowledge_catalog
+        # Tool 7: sync_or_inspect_knowledge_catalog (4 entries + 3 OpenLineage hops incl. Digital Twin)
         res7_inspect = json.loads(sync_or_inspect_knowledge_catalog("INSPECT"))
-        assert len(res7_inspect["catalog_entries"]) == 3
-        assert len(res7_inspect["openlineage_pipeline_topology"]) == 2
+        assert len(res7_inspect["catalog_entries"]) == 4
+        assert len(res7_inspect["openlineage_pipeline_topology"]) == 3
         assert "aspectTypes/okf-governance-template" in res7_inspect["aspect_type"]
         assert "entryTypes/okf-knowledge-asset" in res7_inspect["entry_type"]
         assert "entryGroups/okf-" in res7_inspect["entry_group"]

@@ -38,7 +38,13 @@ from extracter_agent.agent.guardrails import (
     before_agent_callback,
     check_prompt_security,
 )
-from extracter_agent.agent.orchestrator import create_extracter_agent
+from extracter_agent.agent.orchestrator import (
+    EXTRACTER_FALLBACK_MODEL,
+    EXTRACTER_FALLBACK_THINKING_LEVEL,
+    create_extracter_agent,
+    get_extracter_max_llm_calls,
+    is_deadline_exceeded_error,
+)
 from extracter_agent.config import get_config
 from extracter_agent.deploy_config import get_safe_cloud_run_posture
 from extracter_agent.models.intent import IntentCategory
@@ -92,9 +98,13 @@ def _normalize_seeded_bundle(bundle_dir: Path) -> None:
         "sources": "Source Document",
     }
     for md_path in sorted(bundle_dir.rglob("*.md")):
-        if md_path.name in ("index.md", "log.md"):
+        if md_path.name.startswith(".") or md_path.name in ("index.md", "log.md"):
             continue
-        raw = md_path.read_text(encoding="utf-8")
+        try:
+            raw = md_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            # Skip any transient file removed/renamed concurrently during GCS sync
+            continue
         try:
             doc = OKFDocument.parse(raw)
         except Exception:
@@ -164,7 +174,9 @@ def ensure_bundle_seeded() -> Path:
         bundle_dir = (REPO_ROOT / bundle_dir).resolve()
     bundle_dir.mkdir(parents=True, exist_ok=True)
     resolved_key = str(bundle_dir)
-    if resolved_key not in _NORMALIZED_BUNDLE_DIRS and any(bundle_dir.rglob("*.md")):
+    if resolved_key not in _NORMALIZED_BUNDLE_DIRS and any(
+        p for p in bundle_dir.rglob("*.md") if not p.name.startswith(".")
+    ):
         _normalize_seeded_bundle(bundle_dir)
         _NORMALIZED_BUNDLE_DIRS.add(resolved_key)
     return bundle_dir
@@ -188,6 +200,8 @@ def sync_bundle_from_gcs(force: bool = False) -> dict[str, Any]:
 
     downloaded = 0
     try:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        import tempfile
         from google.cloud import storage
 
         client = storage.Client(project=cfg.google_cloud_project)
@@ -195,6 +209,7 @@ def sync_bundle_from_gcs(force: bool = False) -> dict[str, Any]:
         prefix = cfg.destination_gcs_prefix.strip("/") + "/"
         blobs = list(bucket.list_blobs(prefix=prefix))
         remote_rel_paths: set[str] = set()
+        to_download: list[tuple[Any, Path]] = []
         for blob in blobs:
             rel_path = blob.name[len(prefix) :].lstrip("/")
             if not rel_path or not rel_path.endswith(".md") or ".." in rel_path:
@@ -213,9 +228,34 @@ def sync_bundle_from_gcs(force: bool = False) -> dict[str, Any]:
                 if stat.st_size != remote_size and remote_updated > (stat.st_mtime + 1.0):
                     should_pull = True
             if should_pull:
-                local_target.parent.mkdir(parents=True, exist_ok=True)
-                blob.download_to_filename(str(local_target))
-                downloaded += 1
+                to_download.append((blob, local_target))
+
+        def _atomic_download(item: tuple[Any, Path]) -> bool:
+            blob_obj, dest_path = item
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".tmp_okf_", suffix=".tmp", dir=str(dest_path.parent)
+            )
+            os.close(fd)
+            try:
+                blob_obj.download_to_filename(tmp_name, timeout=15)
+                os.replace(tmp_name, dest_path)
+                return True
+            except Exception as dl_exc:
+                logger.debug("Parallel GCS .md download failed for %s: %s", dest_path.name, dl_exc)
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                return False
+
+        if to_download:
+            max_workers = min(12, len(to_download))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [pool.submit(_atomic_download, item) for item in to_download]
+                for fut in as_completed(futures):
+                    if fut.result():
+                        downloaded += 1
 
         # Remove local .md files that were removed in GCS (supports fresh/partial GCS resets)
         for local_md in list(bundle_dir.rglob("*.md")):
@@ -298,14 +338,17 @@ def list_all_okf_files(bundle_dir: Path) -> list[dict[str, Any]]:
         return items
 
     for p in sorted(bundle_dir.rglob("*.md")):
-        if not p.is_file():
+        if p.name.startswith(".") or not p.is_file():
             continue
         rel = p.relative_to(bundle_dir).as_posix()
         concept_id = rel.removesuffix(".md")
         parts = concept_id.split("/")
         category = parts[0] if len(parts) > 1 else "root"
-        raw_txt = p.read_text(encoding="utf-8", errors="replace")
-        stat = p.stat()
+        try:
+            raw_txt = p.read_text(encoding="utf-8", errors="replace")
+            stat = p.stat()
+        except FileNotFoundError:
+            continue
 
         title = concept_id.split("/")[-1]
         doc_type = category.capitalize()
@@ -902,9 +945,15 @@ def create_web_app() -> FastAPI:
                     try:
                         os.environ["OUTPUT_BUNDLE_DIR"] = str(bundle_dir)
 
-                        async def _run_adk_chat_session() -> str:
+                        async def _run_adk_chat_session(
+                            run_model: str | None = None,
+                            run_thinking_level: str | None = None,
+                        ) -> str:
                             runner = InMemoryRunner(
-                                agent=create_extracter_agent(),
+                                agent=create_extracter_agent(
+                                    model_name=run_model,
+                                    thinking_level=run_thinking_level,
+                                ),
                                 app_name="extracter_agent",
                             )
                             session = await runner.session_service.create_session(
@@ -915,12 +964,20 @@ def create_web_app() -> FastAPI:
                                 role="user",
                                 parts=[types.Part.from_text(text=effective_prompt)],
                             )
+                            from google.adk.agents.run_config import RunConfig, StreamingMode
+
                             texts: list[str] = []
                             async for event in runner.run_async(
                                 user_id="workbench_user",
                                 session_id=session.id,
                                 new_message=msg,
+                                run_config=RunConfig(
+                                    streaming_mode=StreamingMode.SSE,
+                                    max_llm_calls=get_extracter_max_llm_calls(),
+                                ),
                             ):
+                                if getattr(event, "partial", False):
+                                    continue
                                 if event.content and event.content.parts:
                                     for part in event.content.parts:
                                         if getattr(part, "function_call", None):
@@ -932,11 +989,38 @@ def create_web_app() -> FastAPI:
                                                     "detail": f"Executed {fc.name}({dict(fc.args or {})})",
                                                 }
                                             )
-                                        if part.text:
+                                        if getattr(part, "text", None) and not getattr(part, "thought", False):
                                             texts.append(part.text)
                             return "\n".join(texts).strip()
 
-                        chat_llm_summary = asyncio.run(_run_adk_chat_session())
+                        async def _run_adk_chat_with_fallback() -> str:
+                            try:
+                                return await _run_adk_chat_session()
+                            except Exception as exc:
+                                if not is_deadline_exceeded_error(exc):
+                                    raise
+                                logger.warning(
+                                    "Standalone ADK chat hit 504 DEADLINE_EXCEEDED; retrying with %s (%s): %s",
+                                    EXTRACTER_FALLBACK_MODEL,
+                                    EXTRACTER_FALLBACK_THINKING_LEVEL,
+                                    exc,
+                                )
+                                _record_step(
+                                    {
+                                        "step": "ADK // FALLBACK",
+                                        "tool": "extracter_orchestrator",
+                                        "detail": (
+                                            f"504 DEADLINE_EXCEEDED; retrying with "
+                                            f"{EXTRACTER_FALLBACK_MODEL} ({EXTRACTER_FALLBACK_THINKING_LEVEL})."
+                                        ),
+                                    }
+                                )
+                                return await _run_adk_chat_session(
+                                    run_model=EXTRACTER_FALLBACK_MODEL,
+                                    run_thinking_level=EXTRACTER_FALLBACK_THINKING_LEVEL,
+                                )
+
+                        chat_llm_summary = asyncio.run(_run_adk_chat_with_fallback())
                     finally:
                         if prev_out is None:
                             os.environ.pop("OUTPUT_BUNDLE_DIR", None)
@@ -1087,9 +1171,15 @@ def create_web_app() -> FastAPI:
                 try:
                     os.environ["OUTPUT_BUNDLE_DIR"] = str(bundle_dir)
 
-                    async def _run_adk_session() -> str:
+                    async def _run_adk_session(
+                        run_model: str | None = None,
+                        run_thinking_level: str | None = None,
+                    ) -> str:
                         runner = InMemoryRunner(
-                            agent=create_extracter_agent(),
+                            agent=create_extracter_agent(
+                                model_name=run_model,
+                                thinking_level=run_thinking_level,
+                            ),
                             app_name="extracter_agent",
                         )
                         session = await runner.session_service.create_session(
@@ -1100,12 +1190,20 @@ def create_web_app() -> FastAPI:
                             role="user",
                             parts=[types.Part.from_text(text=effective_prompt)],
                         )
+                        from google.adk.agents.run_config import RunConfig, StreamingMode
+
                         texts: list[str] = []
                         async for event in runner.run_async(
                             user_id="workbench_user",
                             session_id=session.id,
                             new_message=msg,
+                            run_config=RunConfig(
+                                streaming_mode=StreamingMode.SSE,
+                                max_llm_calls=get_extracter_max_llm_calls(),
+                            ),
                         ):
+                            if getattr(event, "partial", False):
+                                continue
                             if event.content and event.content.parts:
                                 for part in event.content.parts:
                                     if getattr(part, "function_call", None):
@@ -1117,11 +1215,38 @@ def create_web_app() -> FastAPI:
                                                 "detail": f"Executed {fc.name}({dict(fc.args or {})})",
                                             }
                                         )
-                                    if part.text:
+                                    if getattr(part, "text", None) and not getattr(part, "thought", False):
                                         texts.append(part.text)
                         return "\n".join(texts).strip()
 
-                    llm_summary = asyncio.run(_run_adk_session())
+                    async def _run_adk_session_with_fallback() -> str:
+                        try:
+                            return await _run_adk_session()
+                        except Exception as exc:
+                            if not is_deadline_exceeded_error(exc):
+                                raise
+                            logger.warning(
+                                "Standalone ADK extraction hit 504 DEADLINE_EXCEEDED; retrying with %s (%s): %s",
+                                EXTRACTER_FALLBACK_MODEL,
+                                EXTRACTER_FALLBACK_THINKING_LEVEL,
+                                exc,
+                            )
+                            _record_step(
+                                {
+                                    "step": "ADK // FALLBACK",
+                                    "tool": "extracter_orchestrator",
+                                    "detail": (
+                                        f"504 DEADLINE_EXCEEDED; retrying with "
+                                        f"{EXTRACTER_FALLBACK_MODEL} ({EXTRACTER_FALLBACK_THINKING_LEVEL})."
+                                    ),
+                                }
+                            )
+                            return await _run_adk_session(
+                                run_model=EXTRACTER_FALLBACK_MODEL,
+                                run_thinking_level=EXTRACTER_FALLBACK_THINKING_LEVEL,
+                            )
+
+                    llm_summary = asyncio.run(_run_adk_session_with_fallback())
                 finally:
                     if prev_out is None:
                         os.environ.pop("OUTPUT_BUNDLE_DIR", None)

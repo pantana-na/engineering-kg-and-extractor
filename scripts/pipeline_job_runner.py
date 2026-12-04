@@ -96,9 +96,22 @@ def _run_batch_extract(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run batch document extraction over matching raw documents using the selected Gemini 4 model."""
-    from extracter_agent.agent.orchestrator import create_extracter_agent
+    from extracter_agent.agent.orchestrator import (
+        EXTRACTER_FALLBACK_MODEL,
+        EXTRACTER_FALLBACK_THINKING_LEVEL,
+        create_extracter_agent,
+        get_extracter_max_llm_calls,
+        is_deadline_exceeded_error,
+    )
     from extracter_agent.gcs.exporter import GCSExporter
-    from extracter_agent.pdf.processor import multimodal_execution_context
+    from extracter_agent.pdf.processor import (
+        build_pdf_slice_prompt,
+        compute_pdf_page_slices,
+        get_extracter_slice_max_pages,
+        get_pdf_metadata,
+        multimodal_execution_context,
+    )
+    from extracter_agent.tools.pdf_tools import _download_pdf_from_gcs
     from extracter_agent.web_server import ensure_bundle_seeded, list_all_raw_pdfs
     from unified_web.manifest import MANIFEST_STORE
 
@@ -138,27 +151,51 @@ def _run_batch_extract(
     try:
         agent = create_extracter_agent(model_name=model_name)
         runner = InMemoryRunner(agent=agent, app_name="okf_pipeline_job")
+        fallback_runner: InMemoryRunner | None = None
+        slice_max_pages = get_extracter_slice_max_pages()
+        max_llm_calls = get_extracter_max_llm_calls()
 
-        async def _extract_one(rel_path: str) -> None:
-            sess = await runner.session_service.create_session(
+        def _detect_doc_page_count(rel_path: str) -> int:
+            if not rel_path.lower().endswith(".pdf"):
+                return 0
+            local_cand = (cfg.reference_raw_dir / rel_path).resolve()
+            target_p: Path | None = local_cand if local_cand.is_file() else None
+            if target_p is None and cfg.use_gcs_storage:
+                parts = rel_path.split("/", 1)
+                sub = parts[0] if len(parts) == 2 else ""
+                fname = parts[1] if len(parts) == 2 else rel_path
+                try:
+                    target_p, _ = _download_pdf_from_gcs(fname, sub)
+                except Exception:
+                    target_p = None
+            if target_p is None or not target_p.is_file():
+                return 0
+            try:
+                return int(get_pdf_metadata(target_p).get("page_count") or 0)
+            except Exception:
+                return 0
+
+        async def _extract_one(prompt_text: str, active_runner: InMemoryRunner) -> None:
+            sess = await active_runner.session_service.create_session(
                 app_name="okf_pipeline_job",
                 user_id="pipeline-job",
             )
-            prompt = (
-                f"Extract all engineering facts, parameters, equipment tags, instrumentation, "
-                f"connections, and hazards from raw document '{rel_path}' and incrementally "
-                f"create or merge-update all corresponding OKF v0.2 Markdown concept files."
-            )
-            msg = types.Content(role="user", parts=[types.Part.from_text(text=prompt)])
-            async for _event in runner.run_async(
+            from google.adk.agents.run_config import RunConfig, StreamingMode
+
+            msg = types.Content(role="user", parts=[types.Part.from_text(text=prompt_text)])
+            async for _event in active_runner.run_async(
                 user_id="pipeline-job",
                 session_id=sess.id,
                 new_message=msg,
+                run_config=RunConfig(
+                    streaming_mode=StreamingMode.SSE,
+                    max_llm_calls=max_llm_calls,
+                ),
             ):
                 pass
 
         async def _extract_all_docs() -> None:
-            nonlocal extracted_ok
+            nonlocal extracted_ok, fallback_runner
             for idx, doc in enumerate(docs, start=1):
                 rel = doc["relative_path"]
                 base_step = f"[{idx}/{total}] Extracting {rel} ({model_name})"
@@ -173,12 +210,83 @@ def _run_batch_extract(
                         status_payload["step"] = f"{_base} — {phase}: {title}"
                         _write_job_status(execution_id, status_payload)
 
+                base_prompt = (
+                    f"Extract all engineering facts, parameters, equipment tags, instrumentation, "
+                    f"connections, and hazards from raw document '{rel}' and incrementally "
+                    f"create or merge-update all corresponding OKF v0.2 Markdown concept files."
+                )
+                page_count = _detect_doc_page_count(rel)
+                slices = (
+                    compute_pdf_page_slices(page_count, slice_max_pages)
+                    if page_count > slice_max_pages
+                    else []
+                )
+                slice_prompts: list[tuple[str, str]] = (
+                    [
+                        (
+                            f"Slice {s_idx}/{len(slices)} (Pages {s_start}-{min(page_count, s_start + s_cnt - 1)}/{page_count})",
+                            build_pdf_slice_prompt(
+                                base_prompt=base_prompt,
+                                rel_path=rel,
+                                start_page=s_start,
+                                max_pages=s_cnt,
+                                total_pages=page_count,
+                                slice_index=s_idx,
+                                total_slices=len(slices),
+                            ),
+                        )
+                        for s_idx, (s_start, s_cnt) in enumerate(slices, start=1)
+                    ]
+                    if slices
+                    else [("", base_prompt)]
+                )
+
                 try:
                     with multimodal_execution_context(
                         model_name=model_name,
                         progress_callback=_on_vision_progress,
                     ):
-                        await _extract_one(rel)
+                        for slice_label, prompt_text in slice_prompts:
+                            if slice_label:
+                                status_payload["step"] = f"{base_step} — {slice_label}"
+                                _write_job_status(execution_id, status_payload)
+                            try:
+                                await _extract_one(prompt_text, runner)
+                            except Exception as exc:
+                                primary_thinking = (
+                                    os.getenv("EXTRACTER_THINKING_LEVEL", "MEDIUM").strip().upper()
+                                    or "MEDIUM"
+                                )
+                                can_fallback = (
+                                    model_name != EXTRACTER_FALLBACK_MODEL
+                                    or primary_thinking != EXTRACTER_FALLBACK_THINKING_LEVEL
+                                )
+                                if not (can_fallback and is_deadline_exceeded_error(exc)):
+                                    raise
+                                logger.warning(
+                                    "Batch extraction hit 504 DEADLINE_EXCEEDED on %s %s (%s); "
+                                    "retrying with %s (%s): %s",
+                                    rel,
+                                    slice_label,
+                                    model_name,
+                                    EXTRACTER_FALLBACK_MODEL,
+                                    EXTRACTER_FALLBACK_THINKING_LEVEL,
+                                    exc,
+                                )
+                                status_payload["step"] = (
+                                    f"[{idx}/{total}] Fallback {rel} {slice_label} "
+                                    f"({model_name} -> {EXTRACTER_FALLBACK_MODEL} [{EXTRACTER_FALLBACK_THINKING_LEVEL}])"
+                                )
+                                _write_job_status(execution_id, status_payload)
+                                if fallback_runner is None:
+                                    fallback_runner = InMemoryRunner(
+                                        agent=create_extracter_agent(
+                                            model_name=EXTRACTER_FALLBACK_MODEL,
+                                            thinking_level=EXTRACTER_FALLBACK_THINKING_LEVEL,
+                                        ),
+                                        app_name="okf_pipeline_job",
+                                    )
+                                await _extract_one(prompt_text, fallback_runner)
                     extracted_ok += 1
                 except Exception as exc:
                     logger.warning("Extraction failed for %s: %s", rel, exc)
@@ -242,12 +350,16 @@ def _run_spanner_sync(
         use_in_memory=use_in_memory,
     )
 
-    status_payload["step"] = "Ensuring Cloud Spanner DDL v2 (Native ML.PREDICT Model & ANN Vector Index)"
+    status_payload["step"] = "Ensuring Cloud Spanner DDL v2 & Digital Twin Schema (ML.PREDICT Models, ANN Index, TTL Tables)"
     _write_job_status(execution_id, status_payload)
     try:
         repo.ensure_schema_v2()
     except Exception as exc:
         logger.warning("Spanner DDL v2 check notice (continuing with graceful fallback): %s", exc)
+    try:
+        repo.ensure_twin_schema(include_remote_model=True)
+    except Exception as exc:
+        logger.warning("Spanner Digital Twin DDL check notice (continuing with graceful fallback): %s", exc)
 
     status_payload["step"] = f"Synchronizing OKF .md bundle to Cloud Spanner ({sync_mode}, purge={purge})"
     status_payload["percent"] = 70.0 if status_payload["job_mode"] == "extract_and_sync" else 40.0
